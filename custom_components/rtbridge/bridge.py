@@ -315,6 +315,10 @@ def resample_16k_to_24k(pcm: bytes, state: dict) -> bytes:
 
 WAKE_MUTE = 0.0   # fixed mute after session start (the chime is found and cut by ChimeFinder instead)
 HOLD_S = 1.3      # s of feed held back at session start so the chime can be located before anything is sent
+# Only the loud part of the 0.31 s chime is cut: after 0.24 s it is already 20 dB down and the XMOS AEC
+# removes the rest. Cutting the whole chime + 60 ms ate the first sound of a quick «Включи…» (→ «Ключи»).
+CHIME_MUTE_S = 0.24
+CHIME_FADE_S = 0.03   # fade the user's audio back in instead of a hard zero → speech edge
 
 
 class Session:
@@ -381,8 +385,12 @@ class Session:
             if found:
                 start, score = found
                 s0 = max(0, int(start * MIC_RATE))
-                s1 = int((start + self.b.chime.length + 0.06) * MIC_RATE)
+                s1 = int((start + min(CHIME_MUTE_S, self.b.chime.length)) * MIC_RATE)
                 pcm[s0:s1] = 0
+                fade = int(CHIME_FADE_S * MIC_RATE)
+                if 0 < s1 < len(pcm):
+                    seg = pcm[s1:s1 + fade].astype(np.float32)
+                    pcm[s1:s1 + len(seg)] = (seg * np.linspace(0.0, 1.0, len(seg))).astype(np.int16)
                 if s1 > len(pcm):
                     self.mute_until = time.monotonic() + (s1 - len(pcm)) / MIC_RATE
                 log.info("wake chime found at %.2f s of the feed (score %.2f) — muted %.2f-%.2f s", start, score, s0 / MIC_RATE, s1 / MIC_RATE)
