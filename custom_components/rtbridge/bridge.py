@@ -8,6 +8,7 @@ import os
 import re
 import time
 
+import aiohttp
 import numpy as np
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -318,6 +319,9 @@ HOLD_S = 1.3      # s of feed held back at session start so the chime can be loc
 # Only the loud part of the 0.31 s chime is cut: after 0.24 s it is already 20 dB down and the XMOS AEC
 # removes the rest. Cutting the whole chime + 60 ms ate the first sound of a quick «Включи…» (→ «Ключи»).
 CHIME_MUTE_S = 0.24
+SPEAKER_ID_URL = "http://127.0.0.1:10410"   # speaker-id container on the Pi (sherpa-onnx CAM++), see speaker_id/
+SPK_VOICED_S = 2.0    # s of voiced user audio sent for identification (2 s gave 0.62-0.72 for Roman, TV ≤ 0.45)
+SPK_RMS = 700         # int16 RMS above which a 20 ms frame counts as voiced (after the AGC)
 CONTEXT_S = 120.0     # the previous conversation is passed to the next one if it ended less than this ago
 NO_VOICE_S = 5.0      # s after the wake word with no transcribed speech → false wake, end the session
 CHIME_FADE_S = 0.03   # fade the user's audio back in instead of a hard zero → speech edge
@@ -343,6 +347,9 @@ class Session:
         self.last_user_nwords = 0
         self.last_agent_text = ""
         self.history: list[str] = []     # «Роман: …» / «Ты: …» / «Ты вызвала …» → context for the next session
+        self.spk_buf = bytearray()        # voiced ch0 audio for speaker identification
+        self.spk_task: asyncio.Task | None = None
+        self.speaker: dict | None = None  # speaker-id result: status known/unsure/stranger, name, score
         self.stream_is_echo_reply = False
         self.agc_env = 8000.0            # ch0 (XMOS AGC) speech sits around 0.25-0.9 FS; start near x2
         self.agc_gain = self.b.mic_gain
@@ -434,6 +441,8 @@ class Session:
             data = np.clip(x, -32768, 32767).astype(np.int16).tobytes()
         elif self.b.agc:
             data = self._agc(data)            # gentle AGC on top of the XMOS AGC (x1..x8)
+        if path == "ch0" and self.spk_task is None:
+            self._spk_collect(data)
         if self.b.record:
             self._record(data)
         pcm24 = resample_16k_to_24k(data, self.rs_state)
@@ -492,6 +501,70 @@ class Session:
         self._speex_buf = buf[n:]
         return bytes(out)
 
+    def _spk_collect(self, data: bytes):
+        x = np.frombuffer(data, dtype=np.int16)
+        for i in range(0, len(x) - 319, 320):
+            f = x[i:i + 320]
+            if np.sqrt(np.mean(f.astype(np.float32) ** 2)) > SPK_RMS:
+                self.spk_buf += f.tobytes()
+        if len(self.spk_buf) >= SPK_VOICED_S * MIC_RATE * 2:
+            self._spk_start()
+
+    def _spk_start(self):
+        """Identify the speaker from the voiced audio collected so far (once per session)."""
+        if self.spk_task is not None or len(self.spk_buf) < 0.8 * MIC_RATE * 2:
+            return
+        buf = bytes(self.spk_buf)
+        self.spk_task = asyncio.get_running_loop().create_task(self._spk_identify(buf))
+
+    async def _spk_identify(self, buf: bytes):
+        try:
+            http = async_get_clientsession(self.b.hass)
+            async with http.post(SPEAKER_ID_URL + "/identify", data=buf,
+                                 timeout=aiohttp.ClientTimeout(total=3)) as r:
+                res = await r.json()
+        except Exception as e:  # noqa: BLE001 - identification is optional
+            log.info("speaker-id unavailable: %s", e)
+            return
+        self.speaker = res
+        log.info("speaker: %s %s (%.2f, %s, %.1fs)", res.get("status"), res.get("name"), res.get("score", 0),
+                 res.get("scores"), res.get("dur", 0))
+        if self.oai is None or self.ending:
+            return
+        st, name = res.get("status"), res.get("name")
+        if st == "known":
+            note = (f"[система] Голос узнан: сейчас с тобой говорит {name}. Можешь обращаться по имени, "
+                    f"когда это уместно. «Я», «мне», «мой» в его/её просьбах — это {name}.")
+        elif st == "unsure":
+            note = f"[система] Голос похож на {name}, но уверенности нет. Не обращайся по имени."
+        else:
+            note = ("[система] Голос НЕ узнан: это не Роман и не Таня — скорее всего телевизор, видео или гость. "
+                    "Если реплика не обращена к тебе (фраза из передачи, разговор людей между собой), не отвечай "
+                    "ни слова и вызови end_conversation. Явную просьбу к колонке выполняй как обычно (узнавание "
+                    "иногда ошибается и на хозяевах), но не обращайся по имени.")
+        try:
+            await self.oai.inject_text(note, role="system", respond=False)
+        except Exception as e:  # noqa: BLE001
+            log.warning("speaker note not sent: %s", e)
+
+    async def speaker_name(self, wait: float = 1.5) -> str:
+        """«Роман» / «Таня» / «незнакомый голос» / «голос не определён» for hand-offs."""
+        if self.spk_task is None:
+            self._spk_start()
+        if self.spk_task is not None and not self.spk_task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(self.spk_task), wait)
+            except Exception:  # noqa: BLE001
+                pass
+        s = self.speaker or {}
+        if s.get("status") == "known":
+            return s["name"]
+        if s.get("status") == "unsure":
+            return f"похоже, {s.get('name')}"
+        if s.get("status") == "stranger":
+            return "незнакомый голос"
+        return "голос не определён"
+
     def _record(self, data: bytes):
         """Debug: dump the mic feed (after gain) to <config>/rtbridge_rec/<ts>.wav."""
         if self.rec is None:
@@ -522,7 +595,9 @@ class Session:
             self.b.last_context = (time.monotonic(), self.history[-8:])
         self.b.dev.session_end()
         self.b.hass.bus.async_fire("rtbridge_session", {"state": "idle", "session": self.id, "reason": reason,
-                                                         "heard_voice": bool(self.user_text)})
+                                                         "heard_voice": bool(self.user_text),
+                                                         "speaker": (self.speaker or {}).get("name") or "",
+                                                         "speaker_status": (self.speaker or {}).get("status") or ""})
         for t in self._tasks:
             if t is not asyncio.current_task():
                 t.cancel()
@@ -606,7 +681,9 @@ class Session:
                 return
             if nwords:
                 self.last_user_text_at = time.monotonic()
-                self.history.append(f"Роман: {t.strip()}")
+                self._spk_start()
+                who = (self.speaker or {}).get("name") if (self.speaker or {}).get("status") == "known" else "Голос"
+                self.history.append(f"{who}: {t.strip()}")
                 self.last_user_nwords = nwords
             elif self.oai is not None:
                 # Empty transcript = a VAD blip (echo tail, noise). The model tends to answer it with
@@ -806,13 +883,13 @@ class Session:
         if not hass.services.has_service("rest_command", "hermes_trip"):
             log.warning("hermes hand-off skipped: rest_command.hermes_trip is not configured")
             return
-        text = f"ГОЛОС (колонка «Солнце моё») — {what}. Роман сказал: «{heard[:800]}». {details[:900]}"
-
         async def _send():
+            who = await self.speaker_name()
+            text = f"ГОЛОС (колонка «Солнце моё», говорит: {who}) — {what}. Сказано: «{heard[:800]}». {details[:900]}"
             try:
                 await hass.services.async_call("rest_command", "hermes_trip",
                                                {"kind": "voice", "by_car": False, "text": text}, blocking=True)
-                log.info("hermes ← %s: %s", what, heard[:120])
+                log.info("hermes ← %s [%s]: %s", what, who, heard[:120])
             except Exception as e:  # noqa: BLE001 - never break the voice session
                 log.warning("hermes hand-off failed: %s", e)
         hass.async_create_task(_send())
