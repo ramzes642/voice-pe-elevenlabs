@@ -516,6 +516,7 @@ class Session:
                     w.setnchannels(1); w.setsampwidth(2); w.setframerate(MIC_RATE); w.writeframes(buf)
             await self.b.hass.async_add_executor_job(_write)
         self.b.dev.session_end()
+        self.b.hass.bus.async_fire("rtbridge_session", {"state": "idle", "session": self.id, "reason": reason})
         for t in self._tasks:
             if t is not asyncio.current_task():
                 t.cancel()
@@ -1203,6 +1204,10 @@ class RtBridge:
         if self.session and not self.session.ending:
             await self.session.end("new start from device")
         self.session = Session(self, conversation_id, wake_word)
+        # rtbridge bypasses the Assist pipeline, so assist_satellite never goes «listening»: publish our
+        # own event for automations (pause the TV / music while the speaker listens)
+        self.hass.bus.async_fire("rtbridge_session", {"state": "listening", "session": self.session.id,
+                                                      "wake_word": wake_word or ""})
         await self.session.start()
 
     async def _on_audio(self, data: bytes, data2: bytes | None):
