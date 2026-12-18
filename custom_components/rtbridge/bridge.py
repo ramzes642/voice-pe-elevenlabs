@@ -109,7 +109,8 @@ async def hermes_script_tools(hass: HomeAssistant) -> list[dict]:
         fields = d.get("fields") or {}
         tools.append({
             "type": "function", "name": (HERMES_SCRIPT_TOOL_PREFIX + oid[len(HERMES_SCRIPT_PREFIX):])[:64],
-            "description": f"Скрипт от Гермеса «{title}». {d.get('description') or ''}".strip(),
+            "description": (f"Скрипт от Гермеса «{title}». {d.get('description') or ''} "
+                            "Вызывай молча, без вступительных фраз; после запуска скажи только «Готово».").strip(),
             "parameters": {"type": "object",
                            "properties": {k: _field_schema(v) for k, v in fields.items()},
                            "required": [k for k, v in fields.items() if v.get("required")]},
