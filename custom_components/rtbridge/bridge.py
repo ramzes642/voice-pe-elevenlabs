@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -74,6 +75,21 @@ TOOL_HA = {
     "parameters": {"type": "object", "properties": {
         "command": {"type": "string", "description": "команда или вопрос для умного дома, по-русски"}},
         "required": ["command"]},
+}
+
+# Hand-off to the main Hermes agent (default profile chat «🚗 Дорога и дела») via the HA
+# rest_command.hermes_trip webhook. Hermes handles to-dos, reminders and long tasks, then answers
+# by voice on this speaker (ha_say.py --reply) or in Telegram.
+TOOL_HERMES = {
+    "type": "function", "name": "hermes",
+    "description": "Передать задачу главному ассистенту Гермесу. Используй для всего, что НЕ про управление "
+                   "умным домом: напомнить о чём-то, записать дело или покупку в список, что осталось сделать, "
+                   "планы, заказы, поиск информации, любые длинные или многошаговые задачи, а также если "
+                   "команду не получилось выполнить другими инструментами. После вызова скажи коротко: "
+                   "«Передала Гермесу, мяу!».",
+    "parameters": {"type": "object", "properties": {
+        "task": {"type": "string", "description": "задача полностью, со всеми деталями, которые назвал пользователь"}},
+        "required": ["task"]},
 }
 
 
@@ -528,7 +544,7 @@ class Session:
             log.info("AGENT: %s", t); agent_text["cur"] = ""
             self.last_agent_text = t
 
-        tools = [TOOL_END]
+        tools = [TOOL_END, TOOL_HERMES]
         if self.b.ha_tool:
             _names, dups = exposed_names(hass)
             inv = exposed_inventory(hass, dup_names=dups)
@@ -584,6 +600,22 @@ class Session:
             log.info("agent ends the conversation: %r", quote)
             asyncio.get_running_loop().create_task(self._end_after_playback())
             return {"ok": True, "_no_response": True}
+        if name == "hermes":
+            task = (args.get("task") or "").strip()
+            heard = " / ".join(self.user_text[-2:]) if self.user_text else ""
+            if not task and not heard:
+                return {"ok": False, "error": "пустая задача — скажи «М?»"}
+            self._to_hermes("ДЕЛЕГИРОВАНО ТЕБЕ", heard, f"Задача от колонки: {task}")
+            res = {"ok": True, "response_type": "action_done",
+                   "say": "Скажи одной короткой фразой, что передала Гермесу, например «Передала Гермесу, мяу!»."}
+            if self.b.end_after_action:
+                armed = self.pending_end is not None
+                self.pending_end = "handed to hermes"
+                self.pending_end_at = time.monotonic()
+                self.pending_end_audio_at = 0.0
+                if not armed:
+                    asyncio.get_running_loop().create_task(self._end_after_confirmation())
+            return res
         if name in ("home_assistant", "climate_control", "device_control"):
             # The model acts on fragments and mishearings («Мы сидели на кухне» → light on, «на кухне»
             # → light off). Its tool call usually precedes the transcript: wait up to 1.5 s for it and
@@ -623,6 +655,11 @@ class Session:
                 res = await self._climate(args)
             else:
                 res = await self._device(args)
+            if isinstance(res, dict) and res.get("ok") and res.get("response_type", "action_done") == "action_done":
+                heard = self.user_text[-1] if self.user_text else ""
+                self._to_hermes("КОЛОНКА СДЕЛАЛА САМА", heard,
+                                f"Инструмент {name}({json.dumps(args, ensure_ascii=False)[:300]}) → "
+                                f"{json.dumps({k: v for k, v in res.items() if not k.startswith('_')}, ensure_ascii=False)[:300]}")
             if self.b.end_after_action and isinstance(res, dict) and res.get("ok") and res.get("response_type", "action_done") == "action_done":
                 # Several commands in one sentence arrive as several tool calls: re-arm on each one,
                 # the waiter ends the session only after the last confirmation.
@@ -634,6 +671,23 @@ class Session:
                     asyncio.get_running_loop().create_task(self._end_after_confirmation())
             return res
         return {"error": f"unknown tool {name}", "_no_response": True}
+
+    def _to_hermes(self, what: str, heard: str, details: str) -> None:
+        """Fire-and-forget: queue the exchange for the main Hermes agent (rest_command.hermes_trip)."""
+        hass = self.b.hass
+        if not hass.services.has_service("rest_command", "hermes_trip"):
+            log.warning("hermes hand-off skipped: rest_command.hermes_trip is not configured")
+            return
+        text = f"ГОЛОС (колонка «Солнце моё») — {what}. Роман сказал: «{heard[:800]}». {details[:900]}"
+
+        async def _send():
+            try:
+                await hass.services.async_call("rest_command", "hermes_trip",
+                                               {"kind": "voice", "by_car": False, "text": text}, blocking=True)
+                log.info("hermes ← %s: %s", what, heard[:120])
+            except Exception as e:  # noqa: BLE001 - never break the voice session
+                log.warning("hermes hand-off failed: %s", e)
+        hass.async_create_task(_send())
 
     async def _ha_command(self, command: str) -> dict:
         """Hand the phrase to a HA conversation agent (built-in intents or any other agent)."""
