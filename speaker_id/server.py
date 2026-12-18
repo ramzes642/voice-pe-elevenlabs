@@ -1,7 +1,8 @@
 """speaker-id: who is talking to «Солнце моё». Runs on the Pi next to Home Assistant (127.0.0.1:10410).
 
 POST /identify            body = PCM16LE 16 kHz mono  → {"speaker", "name", "score", "status", "scores", "dur"}
-POST /enroll?name=tanya[&display=Таня]  body = PCM16LE  → adds a voice sample
+POST /enroll?name=tanya[&display=Таня][&role=trusted]  body = PCM16LE  → adds a voice sample
+POST /role?name=petya&role=guest   roles: admin (Roman) / trusted (Tanya) / guest (household, friends)
 POST /enroll_rec?name=roman&file=<rec.wav>&start=s&end=s  (sample cut from /recs, the rtbridge recordings)
 GET  /voices              → samples per person;  DELETE /voices?name=x[&last=1]
 GET  /health
@@ -62,6 +63,7 @@ def identify(x: np.ndarray) -> dict:
     status = "known" if sc >= KNOWN else "unsure" if sc >= UNSURE else "stranger"
     return {"status": status, "speaker": best if status != "stranger" else None,
             "name": voices[best]["display"] if best and status != "stranger" else None,
+            "role": voices[best].get("role", "guest") if best and status != "stranger" else None,
             "score": sc, "scores": scores, "dur": round(dur, 2), "ms": int(1000 * (time.monotonic() - t))}
 
 
@@ -72,13 +74,18 @@ def read_rec(name: str, start: float, end: float) -> np.ndarray:
         return pcm(w.readframes(int((end - start) * 16000)))
 
 
-def enroll(name: str, display: str | None, x: np.ndarray, src: str) -> dict:
+ROLES = ("admin", "trusted", "guest")
+
+
+def enroll(name: str, display: str | None, x: np.ndarray, src: str, role: str | None = None) -> dict:
     if len(x) / 16000 < 1.0:
         return {"error": "sample shorter than 1 s"}
     v = embed(x)
-    p = voices.setdefault(name, {"display": display or name.capitalize(), "embs": [], "src": []})
+    p = voices.setdefault(name, {"display": display or name.capitalize(), "role": "guest", "embs": [], "src": []})
     if display:
         p["display"] = display
+    if role in ROLES:
+        p["role"] = role
     p["embs"].append([round(float(a), 5) for a in v]); p["src"].append(src)
     save()
     return {"ok": True, "name": name, "samples": len(p["embs"])}
@@ -98,7 +105,8 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/health":
             return self._out(200, {"ok": True, "voices": list(voices)})
         if u.path == "/voices":
-            return self._out(200, {k: {"display": p["display"], "samples": len(p["embs"]), "src": p["src"][-5:]}
+            return self._out(200, {k: {"display": p["display"], "role": p.get("role", "guest"),
+                                       "samples": len(p["embs"]), "src": p["src"][-5:]}
                                    for k, p in voices.items()})
         self._out(404, {"error": "not found"})
 
@@ -122,10 +130,18 @@ class H(BaseHTTPRequestHandler):
             if u.path == "/identify":
                 return self._out(200, identify(pcm(body)))
             if u.path == "/enroll":
-                return self._out(200, enroll(q["name"][0], q.get("display", [None])[0], pcm(body), "upload " + time.strftime("%F %T")))
+                return self._out(200, enroll(q["name"][0], q.get("display", [None])[0], pcm(body),
+                                             q.get("src", ["upload"])[0] + " " + time.strftime("%F %T"), q.get("role", [None])[0]))
+            if u.path == "/role":
+                n, r = q["name"][0], q["role"][0]
+                if n not in voices or r not in ROLES:
+                    return self._out(400, {"error": "unknown name or role"})
+                voices[n]["role"] = r; save()
+                return self._out(200, {"ok": True, "name": n, "role": r})
             if u.path == "/enroll_rec":
                 f, s, e = q["file"][0], float(q["start"][0]), float(q["end"][0])
-                return self._out(200, enroll(q["name"][0], q.get("display", [None])[0], read_rec(f, s, e), f"{f}@{s}-{e}"))
+                return self._out(200, enroll(q["name"][0], q.get("display", [None])[0], read_rec(f, s, e), f"{f}@{s}-{e}",
+                                             q.get("role", [None])[0]))
             if u.path == "/identify_rec":
                 f, s, e = q["file"][0], float(q["start"][0]), float(q["end"][0])
                 return self._out(200, identify(read_rec(f, s, e)))

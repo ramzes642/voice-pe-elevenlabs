@@ -515,6 +515,7 @@ class Session:
         if self.spk_task is not None or len(self.spk_buf) < 0.8 * MIC_RATE * 2:
             return
         buf = bytes(self.spk_buf)
+        self.spk_pcm = buf
         self.spk_task = asyncio.get_running_loop().create_task(self._spk_identify(buf))
 
     async def _spk_identify(self, buf: bytes):
@@ -531,8 +532,14 @@ class Session:
                  res.get("scores"), res.get("dur", 0))
         if self.oai is None or self.ending:
             return
-        st, name = res.get("status"), res.get("name")
-        if st == "known":
+        st, name, role = res.get("status"), res.get("name"), res.get("role")
+        if st == "known" and role == "guest":
+            note = (f"[система] Голос узнан: говорит {name} — гость дома (не хозяин). Можно: управлять домом "
+                    f"(свет, климат, музыка, ТВ), запускать готовые скрипты hs_*, отвечать на общие вопросы, "
+                    f"передать сообщение Роману или Тане (через hermes: «Сообщение для Романа от {name}: …»). "
+                    f"Нельзя: личные дела, напоминания и переписка Романа и Тани, учить колонку новым трюкам, "
+                    f"просить Гермеса о новых автоматизациях, рассказывать о хозяевах. На такое вежливо откажи.")
+        elif st == "known":
             note = (f"[система] Голос узнан: сейчас с тобой говорит {name}. Можешь обращаться по имени, "
                     f"когда это уместно. «Я», «мне», «мой» в его/её просьбах — это {name}.")
         elif st == "unsure":
@@ -558,7 +565,7 @@ class Session:
                 pass
         s = self.speaker or {}
         if s.get("status") == "known":
-            return s["name"]
+            return s["name"] + (" (гость)" if s.get("role") == "guest" else "")
         if s.get("status") == "unsure":
             return f"похоже, {s.get('name')}"
         if s.get("status") == "stranger":
@@ -591,6 +598,18 @@ class Session:
                 with wave.open(path, "wb") as w:
                     w.setnchannels(1); w.setsampwidth(2); w.setframerate(MIC_RATE); w.writeframes(buf)
             await self.b.hass.async_add_executor_job(_write)
+            spk_pcm, meta = getattr(self, "spk_pcm", b""), {
+                "session": self.id, "reason": reason, "speaker": self.speaker, "user": self.user_text[-6:],
+                "agent": self.last_agent_text}
+
+            def _write_spk():
+                import wave
+                if spk_pcm:
+                    with wave.open(path[:-4] + "_spk.wav", "wb") as w:
+                        w.setnchannels(1); w.setsampwidth(2); w.setframerate(MIC_RATE); w.writeframes(spk_pcm)
+                with open(path[:-4] + ".json", "w") as f:
+                    json.dump(meta, f, ensure_ascii=False)
+            await self.b.hass.async_add_executor_job(_write_spk)
         if self.history:
             self.b.last_context = (time.monotonic(), self.history[-8:])
         self.b.dev.session_end()
