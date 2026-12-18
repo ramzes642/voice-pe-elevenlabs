@@ -2,7 +2,7 @@
 
 POST /identify            body = PCM16LE 16 kHz mono  → {"speaker", "name", "score", "status", "scores", "dur"}
 POST /enroll?name=tanya[&display=Таня][&role=trusted]  body = PCM16LE  → adds a voice sample
-POST /role?name=petya&role=guest   roles: admin (Roman) / trusted (Tanya) / guest (household, friends)
+POST /role?name=petya&role=guest   roles: admin (Roman) / trusted (Tanya) / guest (household, friends) / pending (unconfirmed)
 POST /enroll_rec?name=roman&file=<rec.wav>&start=s&end=s  (sample cut from /recs, the rtbridge recordings)
 GET  /voices              → samples per person;  DELETE /voices?name=x[&last=1]
 GET  /health
@@ -74,7 +74,7 @@ def read_rec(name: str, start: float, end: float) -> np.ndarray:
         return pcm(w.readframes(int((end - start) * 16000)))
 
 
-ROLES = ("admin", "trusted", "guest")
+ROLES = ("admin", "trusted", "guest", "pending")   # pending = introduced themselves, Roman has not confirmed
 
 
 def enroll(name: str, display: str | None, x: np.ndarray, src: str, role: str | None = None) -> dict:

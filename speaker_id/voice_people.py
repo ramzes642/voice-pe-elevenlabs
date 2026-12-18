@@ -8,12 +8,16 @@
                                                          voiced audio the speaker identified)
   voice_people.py add <id> --name Петя [--role guest] --file note.mp4 [--file …]
                                                          enroll from a Telegram voice/video note (single speaker!)
-  voice_people.py role <id> admin|trusted|guest
+  voice_people.py add <id> --name Петя --role pending --session s1797565000
+                                                         enroll from a speaker session id (from the ГОЛОС hand-off);
+                                                         waits up to 60 s for the session to end and be written
+  voice_people.py role <id> admin|trusted|guest|pending
   voice_people.py remove <id> [--last]                   forget a person (or only the last sample)
   voice_people.py check --rec <ts> | --file f            who would it be, without enrolling
 
 Roles: admin = Roman, trusted = Tanya (everything), guest = home control + tricks + messages to Roman/Tanya, no
-personal data, cannot teach tricks. Only Roman or Tanya may ask to add people or change roles.
+personal data, cannot teach tricks; pending = a stranger who introduced themselves, waiting for Roman's OK (the
+speaker does nothing for them, forwards requests to Roman). Only Roman or Tanya may add people or change roles.
 """
 import argparse, json, os, subprocess, sys, tempfile
 
@@ -49,6 +53,19 @@ def rec_pcm(ts: str) -> bytes:
     return raw[44 + int(0.85 * 32000): 44 + 6 * 32000]
 
 
+def session_ts(sid: str, wait: float = 60.0) -> str:
+    """Recording timestamp of a speaker session id (its <ts>.json is written when the session ends)."""
+    import time
+    t0 = time.time()
+    while True:
+        out = ssh(f"cd {RECS} && grep -l '\"session\": \"{sid}\"' $(ls -1t *.json 2>/dev/null | head -40) 2>/dev/null | head -1")
+        if out.strip():
+            return out.strip()[:-5]
+        if time.time() - t0 > wait:
+            sys.exit(f"session {sid}: no recording found")
+        time.sleep(5)
+
+
 def file_chunks(path: str) -> list[bytes]:
     """Decode any audio/video to 16 kHz mono and cut 2-4 s voiced chunks (simple energy gate)."""
     import array, math
@@ -80,7 +97,8 @@ def main():
     r = sub.add_parser("recent"); r.add_argument("-n", type=int, default=15)
     a = sub.add_parser("add"); a.add_argument("id"); a.add_argument("--name"); a.add_argument("--role", default=None)
     a.add_argument("--rec", action="append", default=[]); a.add_argument("--file", action="append", default=[])
-    ro = sub.add_parser("role"); ro.add_argument("id"); ro.add_argument("role", choices=["admin", "trusted", "guest"])
+    a.add_argument("--session", action="append", default=[])
+    ro = sub.add_parser("role"); ro.add_argument("id"); ro.add_argument("role", choices=["admin", "trusted", "guest", "pending"])
     rm = sub.add_parser("remove"); rm.add_argument("id"); rm.add_argument("--last", action="store_true")
     c = sub.add_parser("check"); c.add_argument("--rec", action="append", default=[]); c.add_argument("--file", action="append", default=[])
     o = ap.parse_args()
@@ -100,7 +118,8 @@ def main():
             who = f"{s.get('status')} {s.get('name') or ''} {s.get('score', '')}".strip() if s else "—"
             print(f"{f[:-5]}  [{who}]  {' / '.join(m.get('user') or [])[:90]}")
     elif o.cmd in ("add", "check"):
-        samples = [(f"rec {ts}", rec_pcm(ts)) for ts in o.rec]
+        recs = list(o.rec) + [session_ts(sid) for sid in getattr(o, "session", [])]
+        samples = [(f"rec {ts}", rec_pcm(ts)) for ts in recs]
         for f in o.file:
             samples += [(f"file {os.path.basename(f)}#{i}", x) for i, x in enumerate(file_chunks(f))]
         if not samples:
