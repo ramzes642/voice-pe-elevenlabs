@@ -19,7 +19,7 @@ Roles: admin = Roman, trusted = Tanya (everything), guest = home control + trick
 personal data, cannot teach tricks; pending = a stranger who introduced themselves, waiting for Roman's OK (the
 speaker does nothing for them, forwards requests to Roman). Only Roman or Tanya may add people or change roles.
 """
-import argparse, json, os, subprocess, sys, tempfile
+import argparse, json, os, shlex, subprocess, sys, tempfile
 
 PI = "ramzes@rpi"
 SVC = "http://127.0.0.1:10410"
@@ -45,8 +45,8 @@ def q(s: str) -> str:
 
 def rec_pcm(ts: str) -> bytes:
     """Voiced audio of a session: <ts>_spk.wav if present, else 0.85-6 s of the full recording."""
-    out = ssh(f"sudo sh -c 'f={RECS}/{ts}_spk.wav; [ -f $f ] && cat $f || echo NONE'")
-    if not out.startswith("NONE"):
+    out = ssh(f"sudo sh -c '[ -f {RECS}/{ts}_spk.wav ] && echo YES || echo NONE'")
+    if out.startswith("YES"):
         return subprocess.run(["ssh", "-o", "BatchMode=yes", PI, f"sudo cat {RECS}/{ts}_spk.wav"],
                               capture_output=True).stdout[44:]
     raw = subprocess.run(["ssh", "-o", "BatchMode=yes", PI, f"sudo cat {RECS}/{ts}.wav"], capture_output=True).stdout
@@ -58,7 +58,8 @@ def session_ts(sid: str, wait: float = 60.0) -> str:
     import time
     t0 = time.time()
     while True:
-        out = ssh(f"cd {RECS} && grep -l '\"session\": \"{sid}\"' $(ls -1t *.json 2>/dev/null | head -40) 2>/dev/null | head -1")
+        inner = f"cd {RECS} && grep -l -F '\"session\": \"{sid}\"' *.json 2>/dev/null | tail -1"
+        out = ssh("sudo sh -c " + shlex.quote(inner))
         if out.strip():
             return out.strip()[:-5]
         if time.time() - t0 > wait:
@@ -107,7 +108,7 @@ def main():
         for k, p in api("GET", "/voices").items():
             print(f"{k:10s} {p['display']:12s} {p['role']:8s} {p['samples']} samples")
     elif o.cmd == "recent":
-        out = ssh(f"cd {RECS} && for f in $(ls -1 *.json 2>/dev/null | tail -{o.n}); do echo \"$f $(cat $f)\"; done")
+        out = ssh(f"sudo sh -c 'cd {RECS} && for f in $(ls -1 *.json 2>/dev/null | tail -{o.n}); do echo \"$f $(cat $f)\"; done'")
         for line in out.splitlines():
             f, _, js = line.partition(" ")
             try:
