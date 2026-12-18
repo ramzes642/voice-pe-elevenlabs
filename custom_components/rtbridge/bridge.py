@@ -258,7 +258,7 @@ def normalize_names(command: str, names: list[str]) -> str:
 
 
 _ACTION_RE = re.compile(
-    r"включ|выключ|\bвкл|\bвыкл|вруб|выруб|отключ|подключ|зажг|зажж|погас|запус|останов|нажм|нажат|"
+    r"включ|выключ|\bключ|\bвкл|\bвыкл|погрей|нагре|охлади|вруб|выруб|отключ|подключ|зажг|зажж|погас|запус|останов|нажм|нажат|"
     r"откро|закро|подним|опуст|постав|ставь|установ|сделай|выстав|активир|переключ|прибав|убав|"
     r"сильнее|слабее|тише|громче|тепле|холодн|темнее|ярче|градус|режим|охлад|обогре|разбуд|усып|"
     r"скольк|какая|какой|как |что |где |есть ли|сколько|покажи|скажи|темпер|влажн|состоян|статус|провер"
@@ -780,6 +780,7 @@ class Session:
         """Hand the phrase to a HA conversation agent (built-in intents or any other agent)."""
         if not command:
             return {"error": "empty command"}
+        original_command = command
         # The model usually quotes an exact exposed name («включи Двор освещение»): try the direct
         # router on the untouched phrase first — area stemming would turn «Двор» into «дворик».
         direct = await self._direct_on_off(command)
@@ -819,6 +820,17 @@ class Session:
             return {"ok": False, "error": str(e)[:200]}
         resp = (res or {}).get("response", {}) if isinstance(res, dict) else {}
         self.ha_conversation_id = (res or {}).get("conversation_id") or self.ha_conversation_id
+        if (resp.get("response_type") == "error" and (resp.get("data") or {}).get("code") == "no_valid_targets"
+                and original_command and original_command != command):
+            # area stemming can break an exact name in another case («сцену Охладить спальню» →
+            # «Охладить Спальня»): retry the phrase exactly as the model said it
+            log.info("no target after normalization — retrying the original phrase %r", original_command)
+            try:
+                res = await self.b.hass.services.async_call(
+                    "conversation", "process", {**data, "text": original_command}, blocking=True, return_response=True)
+                resp = (res or {}).get("response", {}) if isinstance(res, dict) else {}
+            except Exception as e:  # noqa: BLE001
+                log.warning("conversation.process retry failed: %s", e)
         speech = resp.get("speech", {}).get("plain", {}).get("speech", "")
         rtype = resp.get("response_type", "")
         out = {"ok": rtype != "error", "response_type": rtype, "speech": speech}
