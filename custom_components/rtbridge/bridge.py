@@ -17,6 +17,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.network import get_url
+from homeassistant.helpers.service import async_get_all_descriptions
 
 from .chime import ChimeFinder
 from .const import (DEFAULT_COMMAND_AGENT, DEFAULT_IDLE_TIMEOUT, DEFAULT_INSTRUCTIONS, DEFAULT_LANGUAGE, DEFAULT_PERSONA, TOOL_RULES,
@@ -66,6 +67,55 @@ TOOL_DEVICE = {
                    "description": "press — нажать кнопку или запустить скрипт"}},
         "required": ["name", "action"]},
 }
+# Scripts prepared by Hermes: every HA script whose object_id starts with HERMES_SCRIPT_PREFIX becomes
+# a tool of its own, re-read at the start of each voice session (no restart needed). The script's
+# description tells the model when to use it; its fields become the tool parameters.
+HERMES_SCRIPT_PREFIX = "hermes_"
+HERMES_SCRIPT_TOOL_PREFIX = "hs_"
+MAX_HERMES_SCRIPTS = 20
+
+
+def _field_schema(field: dict) -> dict:
+    sel = field.get("selector") or {}
+    desc = " ".join(x for x in (field.get("name"), field.get("description")) if x) or "значение"
+    if field.get("example") is not None:
+        desc += f" (например: {field['example']})"
+    if "number" in sel:
+        return {"type": "number", "description": desc}
+    if "boolean" in sel:
+        return {"type": "boolean", "description": desc}
+    if "select" in sel and isinstance((sel.get("select") or {}).get("options"), list):
+        opts = [o if isinstance(o, str) else o.get("value") for o in sel["select"]["options"]]
+        return {"type": "string", "enum": [o for o in opts if o], "description": desc}
+    return {"type": "string", "description": desc}
+
+
+async def hermes_script_tools(hass: HomeAssistant) -> list[dict]:
+    """Build realtime tools from script.hermes_* (alias + description + fields)."""
+    ids = sorted(st.object_id for st in hass.states.async_all("script")
+                 if st.object_id.startswith(HERMES_SCRIPT_PREFIX) and st.state != "unavailable")
+    if not ids:
+        return []
+    try:
+        descr = (await async_get_all_descriptions(hass)).get("script", {})
+    except Exception as e:  # noqa: BLE001
+        log.warning("hermes scripts: descriptions failed: %s", e)
+        descr = {}
+    tools = []
+    for oid in ids[:MAX_HERMES_SCRIPTS]:
+        d = descr.get(oid) or {}
+        st = hass.states.get(f"script.{oid}")
+        title = d.get("name") or (st.attributes.get("friendly_name") if st else oid)
+        fields = d.get("fields") or {}
+        tools.append({
+            "type": "function", "name": (HERMES_SCRIPT_TOOL_PREFIX + oid[len(HERMES_SCRIPT_PREFIX):])[:64],
+            "description": f"Скрипт от Гермеса «{title}». {d.get('description') or ''}".strip(),
+            "parameters": {"type": "object",
+                           "properties": {k: _field_schema(v) for k, v in fields.items()},
+                           "required": [k for k, v in fields.items() if v.get("required")]},
+        })
+    return tools
+
 TOOL_HA = {
     "type": "function", "name": "home_assistant",
     "description": "Умный дом Home Assistant: включить/выключить/настроить свет, розетки, климат, шторы, медиа, "
@@ -561,6 +611,14 @@ class Session:
             if any(st.entity_id.startswith("climate.") and async_should_expose(hass, "conversation", st.entity_id)
                    for st in hass.states.async_all()):
                 tools.append(TOOL_CLIMATE)
+        try:
+            hs_tools = await hermes_script_tools(hass)
+        except Exception as e:  # noqa: BLE001 - a broken script must never break the session
+            log.warning("hermes scripts unavailable: %s", e)
+            hs_tools = []
+        if hs_tools:
+            log.info("hermes scripts: %s", [t["name"] for t in hs_tools])
+            tools.extend(hs_tools)
         self.oai = RealtimeSession(async_get_clientsession(hass), self.b.api_key, model=self.b.model, voice=self.b.voice,
                                    instructions=self.b.instructions, tools=tools, language=self.b.language,
                                    eagerness=self.b.eagerness, on_audio=on_audio, on_audio_done=on_audio_done,
@@ -602,6 +660,30 @@ class Session:
             log.info("agent ends the conversation: %r", quote)
             asyncio.get_running_loop().create_task(self._end_after_playback())
             return {"ok": True, "_no_response": True}
+        if name.startswith(HERMES_SCRIPT_TOOL_PREFIX):
+            oid = HERMES_SCRIPT_PREFIX + name[len(HERMES_SCRIPT_TOOL_PREFIX):]
+            if not self.b.hass.services.has_service("script", oid):
+                return {"ok": False, "error": "скрипта больше нет — передай задачу инструментом hermes"}
+            data = {k: v for k, v in (args or {}).items() if v is not None}
+            try:
+                # blocking=False: scripts may wait (reminders); the session must not hang on them
+                await self.b.hass.services.async_call("script", oid, data, blocking=False)
+            except Exception as e:  # noqa: BLE001
+                log.warning("hermes script %s failed: %s", oid, e)
+                return {"ok": False, "error": f"скрипт не запустился ({str(e)[:120]}) — передай задачу инструментом hermes"}
+            log.info("hermes script %s(%s)", oid, data)
+            heard = self.user_text[-1] if self.user_text else ""
+            self._to_hermes("КОЛОНКА СДЕЛАЛА САМА (скрипт от Гермеса)", heard,
+                            f"Скрипт script.{oid}({json.dumps(data, ensure_ascii=False)[:300]}) запущен.")
+            res = {"ok": True, "response_type": "action_done"}
+            if self.b.end_after_action:
+                armed = self.pending_end is not None
+                self.pending_end = f"hermes script {oid}"
+                self.pending_end_at = time.monotonic()
+                self.pending_end_audio_at = 0.0
+                if not armed:
+                    asyncio.get_running_loop().create_task(self._end_after_confirmation())
+            return res
         if name == "hermes":
             task = (args.get("task") or "").strip()
             heard = " / ".join(self.user_text[-2:]) if self.user_text else ""
