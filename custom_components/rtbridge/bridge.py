@@ -1146,7 +1146,7 @@ class RtBridge:
         except Exception as e:
             log.warning("wake chime template unavailable (%s): chime will not be muted", e)
             self.chime = None
-        self.max_turn = 12.0                 # s of continuous "speech" before the turn is forced (noise)
+        self.max_turn = 20.0                 # s of continuous "speech" before the turn is forced (noise); long requests run 12-15 s
         self.agc_level = int(o.get(OPT_AGC_LEVEL, DEFAULT_AGC_LEVEL))
         self.ns_level = int(o.get(OPT_NS_LEVEL, DEFAULT_NS_LEVEL))
         self.record = bool(o.get(OPT_RECORD, DEFAULT_RECORD))

@@ -123,6 +123,11 @@ class RealtimeSession:
         self.in_speech = False
         await self.send({"type": "input_audio_buffer.commit"})
         await self.request_response()
+        # The forced turn is now waiting for the model: without this the idle watchdog saw
+        # «nobody talking, last activity = speech start 12 s ago» and ended the session in the
+        # same tick, dropping the whole long sentence.
+        self.response_active = True   # until response.created/done arrives
+        self.last_activity = time.monotonic()
 
     async def _recv(self):
         try:
