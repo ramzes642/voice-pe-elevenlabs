@@ -17,6 +17,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.network import get_url
 
+from .chime import ChimeFinder
 from .const import (DEFAULT_COMMAND_AGENT, DEFAULT_IDLE_TIMEOUT, DEFAULT_INSTRUCTIONS, DEFAULT_LANGUAGE, DEFAULT_PERSONA, TOOL_RULES,
                     OPT_END_AFTER_ACTION, DEFAULT_END_AFTER_ACTION, OPT_AGC, DEFAULT_AGC, OPT_RECORD, DEFAULT_RECORD, OPT_AGC_LEVEL, DEFAULT_AGC_LEVEL, OPT_NS_LEVEL, DEFAULT_NS_LEVEL,
                     DEFAULT_MAX_SESSION, DEFAULT_MIC_GAIN, DEFAULT_MODEL, DEFAULT_VAD_EAGERNESS, DEFAULT_VOICE,
@@ -188,6 +189,23 @@ def normalize_names(command: str, names: list[str]) -> str:
     return out
 
 
+_ACTION_RE = re.compile(
+    r"включ|выключ|\bвкл|\bвыкл|вруб|выруб|отключ|подключ|зажг|зажж|погас|запус|останов|нажм|нажат|"
+    r"откро|закро|подним|опуст|постав|ставь|установ|сделай|выстав|активир|переключ|прибав|убав|"
+    r"сильнее|слабее|тише|громче|тепле|холодн|темнее|ярче|градус|режим|охлад|обогре|разбуд|усып|"
+    r"скольк|какая|какой|как |что |где |есть ли|сколько|покажи|скажи|темпер|влажн|состоян|статус|провер"
+)
+
+
+def _polarity(text: str) -> str | None:
+    """'on' / 'off' if the text clearly asks for exactly one of them, else None."""
+    on = re.search(r"(?<!вы)включ|\bвкл\b|зажг|зажж|вруб|подключ", text)
+    off = re.search(r"выключ|\bвыкл\b|погас|выруб|отключ", text)
+    if bool(on) == bool(off):
+        return None
+    return "on" if on else "off"
+
+
 def _quote_in(quote: str, text: str) -> bool:
     """True if a meaningful word of the quoted farewell appears in the transcript text."""
     t = text.lower().replace("ё", "е")
@@ -227,6 +245,10 @@ def resample_16k_to_24k(pcm: bytes, state: dict) -> bytes:
     return np.clip(out, -32768, 32767).astype(np.int16).tobytes()
 
 
+WAKE_MUTE = 0.0   # fixed mute after session start (the chime is found and cut by ChimeFinder instead)
+HOLD_S = 1.3      # s of feed held back at session start so the chime can be located before anything is sent
+
+
 class Session:
     def __init__(self, bridge: "RtBridge", conversation_id: str, wake_word: str | None):
         self.b = bridge
@@ -243,11 +265,14 @@ class Session:
         self.pending_end_at = 0.0
         self.pending_end_audio_at = 0.0
         self.last_user_text_at = 0.0
+        self.last_user_nwords = 0
         self.last_agent_text = ""
         self.stream_is_echo_reply = False
         self.agc_env = 8000.0            # ch0 (XMOS AGC) speech sits around 0.25-0.9 FS; start near x2
         self.agc_gain = self.b.mic_gain
         self.noise_floor = 32767.0
+        self.feed_path = ""
+        self.hold: list[bytes] | None = []
         self.rec = None
         self._speex = None
         self._speex_buf = b""
@@ -271,20 +296,56 @@ class Session:
             await self.end("setup exception")
 
     async def on_audio(self, data: bytes, data2: bytes | None):
+        """Session start: hold the first HOLD_S of the feed, find the wake chime in it (its offset
+        varies with the ring-buffer pre-roll, 0.5-0.9 s), zero it, then push the held audio through
+        the normal path. A fixed mute either let the chime through or ate the user's first word."""
+        if self.hold is not None:
+            self.mic_chunks += 1
+            if data:
+                self.hold.append(data)
+            held = sum(len(c) for c in self.hold) / (2 * MIC_RATE)
+            if held < HOLD_S or self.oai is None or not self.oai.ready.is_set():
+                return
+            raw, self.hold = b"".join(self.hold), None
+            pcm = np.frombuffer(raw, dtype=np.int16).copy()
+            found = self.b.chime.find(pcm) if self.b.chime else None
+            if found:
+                start, score = found
+                s0 = max(0, int(start * MIC_RATE))
+                s1 = int((start + self.b.chime.length + 0.06) * MIC_RATE)
+                pcm[s0:s1] = 0
+                if s1 > len(pcm):
+                    self.mute_until = time.monotonic() + (s1 - len(pcm)) / MIC_RATE
+                log.info("wake chime found at %.2f s of the feed (score %.2f) — muted %.2f-%.2f s", start, score, s0 / MIC_RATE, s1 / MIC_RATE)
+            else:
+                log.info("wake chime not found in the first %.1f s of the feed", held)
+            raw = pcm.tobytes()
+            for i in range(0, len(raw), 1024):
+                await self._feed(raw[i:i + 1024], None)
+            return
+        self.mic_chunks += 1
+        await self._feed(data, data2)
+
+    async def _feed(self, data: bytes, data2: bytes | None):
         """Mic feed for the model. Two channels arrive from the device: ch0 = the XMOS pipeline's
         ASR output (AEC+IC+NS+AGC — what Home Assistant's own STT uses, good far-field level) and
         ch1 = the same without AGC (very quiet: a voice at 2 m is ~50 LSB, but it carries almost no
         residual of the device's own voice). ch0 leaks our playback back at -10 dB and tripped the
         VAD, so: ch0 while the device is silent, ch1 (fixed gain, ducked) while it is speaking."""
-        self.mic_chunks += 1
         if not data and not data2:
             return
         now = time.monotonic()
-        muted = now < self.mute_until or now - self.t0 < self.b.start_mute
+        # The feed opens with the wake chime inside the ring-buffer pre-roll (firmware starts the
+        # stream 100 ms after the chime): mute it so neither the AGC nor the VAD sees it.
+        muted = now < self.mute_until or now - self.t0 < max(self.b.start_mute, WAKE_MUTE)
         playing = self.stream is not None and self.b.dev.recently_playing(1.0)   # + reverb tail of «Готово»
         use_ch1 = playing and bool(data2) and (not data or len(data2) == len(data))
         if not data and not use_ch1:
             return                            # the firmware sends a ch1-only message when only its ring buffer is full
+        path = "mute" if muted else "ch1" if use_ch1 else "ch0"
+        if path != self.feed_path:
+            log.info("mic feed → %s (t=%.2fs, playing=%s)", path, now - self.t0, playing)
+            self.feed_path = path
         if muted:
             data = bytes(len(data) or len(data2))   # echo guard at announcement start / wake chime
             self.agc_env = 8000.0             # the chime's residual must not set the AGC envelope
@@ -300,10 +361,10 @@ class Session:
             self.pending.append(pcm24)
             return
         if self.pending:
-            # Only the last ~0.3 s of pre-ready audio is worth sending; the rest is the wake chime
-            # and its echo, and a big burst at session start degraded the model's hearing of the
-            # first utterance.
-            for p in self.pending[-10:]:
+            # Everything captured before OpenAI was ready (0.9-1.8 s): the firmware starts the mic
+            # 800 ms after the chime, so this is the user's first words, not the chime. Keeping only
+            # the last 0.3 s turned «Выключи телек» into «Челек» or nothing at all.
+            for p in self.pending:
                 await self.oai.send_audio(p)
             self.pending.clear()
         await self.oai.send_audio(pcm24)
@@ -364,9 +425,8 @@ class Session:
         log.info("session %s ending: %s (%.1fs, %d mic chunks)", self.id, reason, time.monotonic() - self.t0, self.mic_chunks)
         if self.stream:
             self.stream.close(discard=True)
-        if self.b.dev.playing:
-            await asyncio.sleep(0.5)                 # let the device finish reading the closed stream before STOP
-            self.b.dev.stop_playback()
+        # The closed stream ends playback by itself (paced to real time); STOP is never sent — see
+        # on_speech_started.
         if self.oai:
             await self.oai.close()
         if self.rec is not None:
@@ -425,18 +485,20 @@ class Session:
         def on_speech_started():
             if self.stream and not self.stream.closed:
                 self.stream.close(discard=True)      # EOF ends the paced stream within ~lead s
-            dev.stop_playback_later()                # STOP only if still playing half a second later
+            # No media_player STOP: every STOP of a chunked stream the device was still reading has
+            # ended in an interrupt-WDT crash in lwIP (select waiter signalled on a freed socket).
             dev.user_speaking()
 
         def _words(x: str) -> set[str]:
-            return {w for w in re.sub(r"[^\w ]+", " ", x.lower().replace("ё", "е")).split() if len(w) > 1}
+            # stems (first 5 letters): «сделал» echoed back from «сделаю» must still match
+            return {w[:5] for w in re.sub(r"[^\w ]+", " ", x.lower().replace("ё", "е")).split() if len(w) > 1}
 
         def on_user(t: str):
             log.info("USER:  %s", t); self.user_text.append(t)
             # Echo guard: the device's own last sentence coming back through the mic is transcribed as
             # the user («Готово.»). If every word is from the agent's last utterance, it is echo.
             tw = _words(t)
-            if tw and tw <= _words(self.last_agent_text) | {"готово", "готова", "ок", "да"}:
+            if tw and tw <= _words(self.last_agent_text) | {"готов", "ок", "да", "хорош"}:
                 log.info("echo of the agent's own speech ignored: %r", t)
                 self.user_text.pop()
                 if self.oai is not None:
@@ -444,15 +506,23 @@ class Session:
                     if self.stream and not self.stream.closed and self.stream_is_echo_reply:
                         self.stream.close(discard=True)
                 return
-            if t.strip():
+            nwords = len(re.findall(r"[^\W\d_]{2,}", t))
+            # One or two words arriving while the device speaks (or just after) are its own voice
+            # or room noise («Жила была», «Садат маса»), and the model babbles on them.
+            if 0 < nwords <= 2 and self.b.dev.recently_playing(1.0) and self.oai is not None:
+                log.info("short fragment during playback ignored: %r", t)
+                self.user_text.pop()
+                asyncio.get_running_loop().create_task(self.oai.cancel_response())
+                return
+            if nwords:
                 self.last_user_text_at = time.monotonic()
+                self.last_user_nwords = nwords
             elif self.oai is not None:
                 # Empty transcript = a VAD blip (echo tail, noise). The model tends to answer it with
                 # a hallucinated «Пока!» + end_conversation: cancel that response and drop its audio.
                 asyncio.get_running_loop().create_task(self.oai.cancel_response())
                 if self.stream and not self.stream.closed:
                     self.stream.close(discard=True)
-                dev.stop_playback()
 
         def on_agent(t: str):
             log.info("AGENT: %s", t); agent_text["cur"] = ""
@@ -506,7 +576,7 @@ class Session:
             # Accept if the quoted words were transcribed, OR the quote is a clear farewell and the user
             # really said something in the last 6 s (the transcriber mangled «Всё, пока» into «Чопан»);
             # hallucinated farewells come on empty/echo transcripts, which do not count as user text.
-            said_recently = time.monotonic() - self.last_user_text_at < 6.0
+            said_recently = time.monotonic() - self.last_user_text_at < 6.0 and self.last_user_nwords >= 3
             plausible = any(w in quote.lower().replace("ё", "е") for w in farewell_words) and said_recently
             if len(quote) < 3 or not (_quote_in(quote, heard) or plausible):
                 log.warning("end_conversation refused: quote=%r, recent=%r", quote, heard)
@@ -515,6 +585,38 @@ class Session:
             asyncio.get_running_loop().create_task(self._end_after_playback())
             return {"ok": True, "_no_response": True}
         if name in ("home_assistant", "climate_control", "device_control"):
+            # The model acts on fragments and mishearings («Мы сидели на кухне» → light on, «на кухне»
+            # → light off). Its tool call usually precedes the transcript: wait up to 1.5 s for it and
+            # refuse when what the user said carries no action verb. No transcript at all → allow.
+            n = len(self.user_text)
+            for _ in range(15):
+                if len(self.user_text) > n:
+                    break
+                await asyncio.sleep(0.1)
+            if self.user_text and time.monotonic() - self.last_user_text_at < 4.0:
+                said = self.user_text[-1].lower().replace("ё", "е")
+                if not _ACTION_RE.search(said):
+                    log.warning("%s refused: no action verb in %r", name, self.user_text[-1])
+                    return {"ok": False, "error": f"в реплике «{self.user_text[-1]}» нет команды — не выполняй, скажи «М?»"}
+                # «включи» / «выключи» sound alike to the realtime model; the transcriber gets them
+                # right far more often. If they disagree on on/off, trust the transcript.
+                want = _polarity(said)
+                if want:
+                    if name == "home_assistant":
+                        cmd = args.get("command") or ""
+                        have = _polarity(cmd.lower().replace("ё", "е"))
+                        if have and have != want:
+                            fixed = re.sub(r"выключ|включ", {"on": "включ", "off": "выключ"}[want], cmd, count=1, flags=re.I)
+                            log.warning("verb polarity corrected from the transcript: %r → %r", cmd, fixed)
+                            args = {**args, "command": fixed}
+                    elif name == "device_control" and args.get("action") in ("turn_on", "turn_off"):
+                        if args["action"] != {"on": "turn_on", "off": "turn_off"}[want]:
+                            log.warning("verb polarity corrected from the transcript: %s → %s", args["action"], want)
+                            args = {**args, "action": {"on": "turn_on", "off": "turn_off"}[want]}
+                    elif name == "climate_control" and args.get("action") in ("turn_on", "turn_off"):
+                        if args["action"] != {"on": "turn_on", "off": "turn_off"}[want]:
+                            log.warning("verb polarity corrected from the transcript: %s → %s", args["action"], want)
+                            args = {**args, "action": {"on": "turn_on", "off": "turn_off"}[want]}
             if name == "home_assistant":
                 res = await self._ha_command(args.get("command") or "")
             elif name == "climate_control":
@@ -522,10 +624,14 @@ class Session:
             else:
                 res = await self._device(args)
             if self.b.end_after_action and isinstance(res, dict) and res.get("ok") and res.get("response_type", "action_done") == "action_done":
+                # Several commands in one sentence arrive as several tool calls: re-arm on each one,
+                # the waiter ends the session only after the last confirmation.
+                armed = self.pending_end is not None
                 self.pending_end = f"action done ({name})"
                 self.pending_end_at = time.monotonic()
                 self.pending_end_audio_at = 0.0
-                asyncio.get_running_loop().create_task(self._end_after_confirmation())
+                if not armed:
+                    asyncio.get_running_loop().create_task(self._end_after_confirmation())
             return res
         return {"error": f"unknown tool {name}", "_no_response": True}
 
@@ -577,6 +683,11 @@ class Session:
         out = {"ok": rtype != "error", "response_type": rtype, "speech": speech}
         if rtype == "error":
             out["error_code"] = resp.get("data", {}).get("code")
+            # «выключи свет во дворике»: no area «дворик», but the helper «Двор освещение» is exposed —
+            # match the phrase's content words against entity names by stem before giving up.
+            fb = await self._fuzzy_on_off(command)
+            if fb is not None:
+                return fb
         else:
             # what HA actually touched, with the state it is in now — so the model can report
             # honestly when a target is unavailable (HA still says action_done in that case)
@@ -671,6 +782,53 @@ class Session:
         res = {"ok": True, "response_type": "action_done", "speech": f"{st.name}: {service}", "targets": [st.name],
                "state_now": now.state if now else None}
         log.info("direct %s → %s", command, res)
+        return res
+
+    _STOP_WORDS = {"свет", "света", "освещение", "лампу", "лампа", "в", "во", "на", "и", "а", "пожалуйста", "весь", "все", "всё"}
+
+    async def _fuzzy_on_off(self, command: str) -> dict | None:
+        """Fallback after HA failed: «включи/выключи …» where every content word of the phrase is a
+        stem of exactly one exposed entity's name (or alias) → switch that entity."""
+        m = self._ONOFF_RE.match(command.replace("ё", "е"))
+        if not m:
+            return None
+        verb = m.group(1).lower()
+        words = [w for w in re.findall(r"[^\W\d_]+", (m.group(2) + " " + (m.group(3) or "")).lower()) if w not in self._STOP_WORDS]
+        stems = [w[:max(3, len(w) - 2)] for w in words if len(w) >= 4]
+        if not stems:
+            return None
+        hass = self.b.hass
+        ent_reg = er.async_get(hass)
+        cands = []
+        for st in hass.states.async_all():
+            dom = st.entity_id.split(".")[0]
+            if dom in ("sensor", "binary_sensor", "climate", "scene", "automation", "script", "button", "event", "update", "media_player"):
+                continue
+            if not async_should_expose(hass, "conversation", st.entity_id):
+                continue
+            ent = ent_reg.async_get(st.entity_id)
+            names = [st.name] + [a for a in ((ent.aliases if ent else None) or ()) if isinstance(a, str)]
+            for n in names:
+                nw = [w for w in re.findall(r"[^\W\d_]+", n.lower().replace("ё", "е")) if w not in self._STOP_WORDS]
+                if nw and all(any(w.startswith(stem) or stem.startswith(w[:max(3, len(w) - 2)]) for w in nw) for stem in stems):
+                    cands.append(st)
+                    break
+        if len(cands) != 1:
+            log.info("fuzzy: %d candidates for %r — giving up", len(cands), command)
+            return None
+        st = cands[0]
+        if st.state == "unavailable":
+            return {"ok": False, "error": f"{st.name} сейчас недоступно (unavailable)", "targets": [st.name]}
+        service = "turn_on" if verb.startswith("вкл") else "turn_off"
+        try:
+            await hass.services.async_call("homeassistant", service, {"entity_id": st.entity_id}, blocking=True)
+        except Exception as e:
+            return {"ok": False, "error": str(e)[:200]}
+        await asyncio.sleep(0.8)
+        now = hass.states.get(st.entity_id)
+        res = {"ok": True, "response_type": "action_done", "speech": f"{st.name}: {service}", "targets": [st.name],
+               "state_now": now.state if now else None}
+        log.info("fuzzy %s → %s", command, res)
         return res
 
     async def _device(self, args: dict) -> dict:
@@ -788,13 +946,20 @@ class Session:
     async def _end_after_confirmation(self):
         """Command executed: let the model say «Готово», wait for the device to finish playing it,
         then end — unless the user started talking again meanwhile."""
-        reason = self.pending_end
-        for _ in range(80):            # up to 8 s for the confirmation audio to start
+        deadline = time.monotonic() + 25
+        while True:                    # until the confirmation that follows the LAST tool call has been spoken
             await asyncio.sleep(0.1)
             if self.pending_end is None or self.ending:
                 return
-            if self.stream is not None and self.stream.closed:
-                break
+            if time.monotonic() > deadline:
+                log.info("end-after-action: no confirmation within 25 s — leaving it to the idle timer")
+                self.pending_end = None
+                return
+            if self.oai.response_active or self.oai.tool_busy:
+                continue               # the model is still talking or calling tools («по очереди»)
+            if self.pending_end_audio_at and self.stream is not None and self.stream.closed:
+                break                  # audio that started after the last tool result has ended
+        reason = self.pending_end
         await self.b.dev.wait_playback_done(15)
         await asyncio.sleep(0.3)
         # Keep the session only if the user really said something after the command (a non-empty
@@ -802,7 +967,8 @@ class Session:
         # The command's own transcript arrives after the tool call — only text that came in after the
         # confirmation started playing means the user went on talking.
         baseline = (self.pending_end_audio_at or self.pending_end_at) + 0.3
-        if self.pending_end is None or self.ending or self.oai.in_speech or self.last_user_text_at > baseline:
+        continued = self.last_user_text_at > baseline and self.last_user_nwords >= 2   # «Габл.» is echo, not talk
+        if self.pending_end is None or self.ending or self.oai.in_speech or continued:
             log.info("end-after-action skipped: user continued")
             self.pending_end = None
             return
@@ -831,6 +997,11 @@ class RtBridge:
         self.end_after_action = bool(o.get(OPT_END_AFTER_ACTION, DEFAULT_END_AFTER_ACTION))
         self.agc = bool(o.get(OPT_AGC, DEFAULT_AGC))
         self.agc_min, self.agc_max = 1.0, 3.0
+        try:
+            self.chime = ChimeFinder()
+        except Exception as e:
+            log.warning("wake chime template unavailable (%s): chime will not be muted", e)
+            self.chime = None
         self.max_turn = 12.0                 # s of continuous "speech" before the turn is forced (noise)
         self.agc_level = int(o.get(OPT_AGC_LEVEL, DEFAULT_AGC_LEVEL))
         self.ns_level = int(o.get(OPT_NS_LEVEL, DEFAULT_NS_LEVEL))
