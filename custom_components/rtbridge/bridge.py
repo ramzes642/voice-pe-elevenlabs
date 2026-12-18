@@ -318,6 +318,7 @@ HOLD_S = 1.3      # s of feed held back at session start so the chime can be loc
 # Only the loud part of the 0.31 s chime is cut: after 0.24 s it is already 20 dB down and the XMOS AEC
 # removes the rest. Cutting the whole chime + 60 ms ate the first sound of a quick «Включи…» (→ «Ключи»).
 CHIME_MUTE_S = 0.24
+CONTEXT_S = 120.0     # the previous conversation is passed to the next one if it ended less than this ago
 NO_VOICE_S = 5.0      # s after the wake word with no transcribed speech → false wake, end the session
 CHIME_FADE_S = 0.03   # fade the user's audio back in instead of a hard zero → speech edge
 
@@ -341,6 +342,7 @@ class Session:
         self.last_user_text_at = 0.0
         self.last_user_nwords = 0
         self.last_agent_text = ""
+        self.history: list[str] = []     # «Роман: …» / «Ты: …» / «Ты вызвала …» → context for the next session
         self.stream_is_echo_reply = False
         self.agc_env = 8000.0            # ch0 (XMOS AGC) speech sits around 0.25-0.9 FS; start near x2
         self.agc_gain = self.b.mic_gain
@@ -516,6 +518,8 @@ class Session:
                 with wave.open(path, "wb") as w:
                     w.setnchannels(1); w.setsampwidth(2); w.setframerate(MIC_RATE); w.writeframes(buf)
             await self.b.hass.async_add_executor_job(_write)
+        if self.history:
+            self.b.last_context = (time.monotonic(), self.history[-8:])
         self.b.dev.session_end()
         self.b.hass.bus.async_fire("rtbridge_session", {"state": "idle", "session": self.id, "reason": reason,
                                                          "heard_voice": bool(self.user_text)})
@@ -602,6 +606,7 @@ class Session:
                 return
             if nwords:
                 self.last_user_text_at = time.monotonic()
+                self.history.append(f"Роман: {t.strip()}")
                 self.last_user_nwords = nwords
             elif self.oai is not None:
                 # Empty transcript = a VAD blip (echo tail, noise). The model tends to answer it with
@@ -613,6 +618,8 @@ class Session:
         def on_agent(t: str):
             log.info("AGENT: %s", t); agent_text["cur"] = ""
             self.last_agent_text = t
+            if t.strip():
+                self.history.append(f"Ты: {t.strip()}")
 
         tools = [TOOL_END, TOOL_HERMES]
         if self.b.ha_tool:
@@ -638,7 +645,7 @@ class Session:
             log.info("hermes scripts: %s", [t["name"] for t in hs_tools])
             tools.extend(hs_tools)
         self.oai = RealtimeSession(async_get_clientsession(hass), self.b.api_key, model=self.b.model, voice=self.b.voice,
-                                   instructions=self.b.instructions, tools=tools, language=self.b.language,
+                                   instructions=self.b.instructions + self._prev_context(), tools=tools, language=self.b.language,
                                    eagerness=self.b.eagerness, on_audio=on_audio, on_audio_done=on_audio_done,
                                    on_speech_started=on_speech_started, on_agent_transcript=on_agent,
                                    on_user_transcript=on_user, on_tool=self._tool)
@@ -655,8 +662,26 @@ class Session:
         if self.b.greeting:
             await self.oai.request_response("Поздоровайся одним коротким словом или фразой, например «Слушаю!».")
 
+    def _prev_context(self) -> str:
+        """The previous conversation, if it ended less than CONTEXT_S ago: Roman often follows up
+        («а теперь найди другое») and the new session must continue in the same way (same tool)."""
+        ctx = getattr(self.b, "last_context", None)
+        if not ctx:
+            return ""
+        ago = time.monotonic() - ctx[0]
+        if ago > CONTEXT_S:
+            return ""
+        log.info("passing the previous conversation (%.0f s ago, %d lines)", ago, len(ctx[1]))
+        return ("\n\nПРЕДЫДУЩИЙ РАЗГОВОР (закончился %d с назад):\n%s\n"
+                "Если новая реплика его продолжает («а теперь…», «найди другое», «ещё», «не то», «громче», "
+                "«выключи обратно»), действуй так же: тем же инструментом с новыми параметрами, без передачи "
+                "Гермесу. Если это новая тема — просто не обращай внимания на этот блок."
+                % (int(ago), "\n".join(ctx[1])))
+
     # ---- tools ------------------------------------------------------------------------
     async def _tool(self, name: str, call_id: str, args: dict):
+        if name != "end_conversation":
+            self.history.append(f"Ты вызвала {name}({json.dumps(args, ensure_ascii=False)})")
         if name == "end_conversation":
             quote = (args.get("quote") or "").strip()
             # The transcript of the farewell usually lands *after* the tool call: give it up to 3 s.
