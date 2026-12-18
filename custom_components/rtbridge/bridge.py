@@ -318,6 +318,7 @@ HOLD_S = 1.3      # s of feed held back at session start so the chime can be loc
 # Only the loud part of the 0.31 s chime is cut: after 0.24 s it is already 20 dB down and the XMOS AEC
 # removes the rest. Cutting the whole chime + 60 ms ate the first sound of a quick «Включи…» (→ «Ключи»).
 CHIME_MUTE_S = 0.24
+NO_VOICE_S = 5.0      # s after the wake word with no transcribed speech → false wake, end the session
 CHIME_FADE_S = 0.03   # fade the user's audio back in instead of a hard zero → speech edge
 
 
@@ -516,7 +517,8 @@ class Session:
                     w.setnchannels(1); w.setsampwidth(2); w.setframerate(MIC_RATE); w.writeframes(buf)
             await self.b.hass.async_add_executor_job(_write)
         self.b.dev.session_end()
-        self.b.hass.bus.async_fire("rtbridge_session", {"state": "idle", "session": self.id, "reason": reason})
+        self.b.hass.bus.async_fire("rtbridge_session", {"state": "idle", "session": self.id, "reason": reason,
+                                                         "heard_voice": bool(self.user_text)})
         for t in self._tasks:
             if t is not asyncio.current_task():
                 t.cancel()
@@ -540,6 +542,11 @@ class Session:
                 quiet_since = max(self.oai.last_activity, self.b.dev.idle_since)
                 if not busy and time.monotonic() - quiet_since > self.b.idle_timeout:
                     await self.end("idle"); return
+                # False wake (often the TV's own voice): nobody has said a word NO_VOICE_S after the wake.
+                # End early so the paused TV / music resumes quickly; VAD blips on noise must not hold it.
+                if (not self.user_text and not self.oai.in_speech and not self.oai.response_active
+                        and not self.oai.tool_busy and time.monotonic() - self.t0 > NO_VOICE_S):
+                    await self.end("no voice"); return
                 if self.oai.closed.is_set():
                     await self.end("openai connection closed"); return
 
