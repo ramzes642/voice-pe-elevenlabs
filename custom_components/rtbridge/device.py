@@ -104,7 +104,7 @@ class VoicePE:
     def _on_state(self, state):
         if isinstance(state, MediaPlayerEntityState) and state.key == self.media_key:
             self.media_state = state.state
-            log.debug("media_player state: %s", state.state)
+            log.info("media_player state: %s", state.state)
             if state.state in (MediaPlayerState.IDLE, MediaPlayerState.NONE, MediaPlayerState.PAUSED):
                 self._player_idle.set()
                 self._announcing_since = None
