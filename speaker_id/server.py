@@ -23,6 +23,7 @@ RECS = os.environ.get("SPK_RECS", "/recs")
 KNOWN = float(os.environ.get("SPK_KNOWN", "0.45"))
 UNSURE = float(os.environ.get("SPK_UNSURE", "0.30"))
 MIN_S, MAX_S = 0.6, 8.0
+AUTO_MAX = int(os.environ.get("SPK_AUTO_MAX", "40"))
 
 ex = sherpa_onnx.SpeakerEmbeddingExtractor(sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=MODEL, num_threads=2))
 lock = threading.Lock()
@@ -87,6 +88,12 @@ def enroll(name: str, display: str | None, x: np.ndarray, src: str, role: str | 
     if role in ROLES:
         p["role"] = role
     p["embs"].append([round(float(a), 5) for a in v]); p["src"].append(src)
+    # auto-learned samples (rtbridge, low-confidence but confirmed sessions) are a rolling window: the oldest
+    # auto sample goes once there are more than AUTO_MAX; hand-picked samples are never dropped
+    auto = [i for i, s_ in enumerate(p["src"]) if s_.startswith("auto")]
+    while len(auto) > AUTO_MAX:
+        i = auto.pop(0); del p["embs"][i]; del p["src"][i]
+        auto = [j - 1 if j > i else j for j in auto]
     save()
     return {"ok": True, "name": name, "samples": len(p["embs"])}
 

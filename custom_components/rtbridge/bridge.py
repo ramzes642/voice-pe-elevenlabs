@@ -321,7 +321,10 @@ HOLD_S = 1.3      # s of feed held back at session start so the chime can be loc
 CHIME_MUTE_S = 0.24
 SPEAKER_ID_URL = "http://127.0.0.1:10410"   # speaker-id container on the Pi (sherpa-onnx CAM++), see speaker_id/
 SPK_VOICED_S = 2.0    # s of voiced user audio sent for identification (2 s gave 0.62-0.72 for Roman, TV ≤ 0.45)
-SPK_RMS = 700         # int16 RMS above which a 20 ms frame counts as voiced (after the AGC)
+SPK_RMS = 700
+# Self-learning: a session that identified a known person with low confidence, clearly apart from everyone else,
+# and did something real (a tool ran) adds its voiced audio to that person's samples (night voice, distance…).
+SPK_LEARN_MIN, SPK_LEARN_MAX, SPK_LEARN_MARGIN = 0.30, 0.60, 0.20         # int16 RMS above which a 20 ms frame counts as voiced (after the AGC)
 CONTEXT_S = 120.0     # the previous conversation is passed to the next one if it ended less than this ago
 NO_VOICE_S = 5.0      # s after the wake word with no transcribed speech → false wake, end the session
 CHIME_FADE_S = 0.03   # fade the user's audio back in instead of a hard zero → speech edge
@@ -350,6 +353,7 @@ class Session:
         self.spk_buf = bytearray()        # voiced ch0 audio for speaker identification
         self.spk_task: asyncio.Task | None = None
         self.speaker: dict | None = None  # speaker-id result: status known/unsure/stranger, name, score
+        self.did_action = False           # a tool other than end_conversation ran (the user really talked to us)
         self.stream_is_echo_reply = False
         self.agc_env = 8000.0            # ch0 (XMOS AGC) speech sits around 0.25-0.9 FS; start near x2
         self.agc_gain = self.b.mic_gain
@@ -560,6 +564,25 @@ class Session:
         except Exception as e:  # noqa: BLE001
             log.warning("speaker note not sent: %s", e)
 
+    async def _spk_learn(self, reason: str):
+        s, pcm = self.speaker or {}, getattr(self, "spk_pcm", b"")
+        sc = s.get("scores") or {}
+        who = s.get("speaker")
+        if not (who and self.did_action and len(pcm) >= 1.5 * MIC_RATE * 2 and s.get("role") != "pending"):
+            return
+        best = sc.get(who, 0.0)
+        second = max([v for k, v in sc.items() if k != who] or [0.0])
+        if not (SPK_LEARN_MIN <= best < SPK_LEARN_MAX and best - second >= SPK_LEARN_MARGIN):
+            return
+        try:
+            http = async_get_clientsession(self.b.hass)
+            async with http.post(f"{SPEAKER_ID_URL}/enroll?name={who}&src=auto%20{self.id}", data=pcm,
+                                 timeout=aiohttp.ClientTimeout(total=5)) as r:
+                res = await r.json()
+            log.info("speaker-id learned: %s +1 sample (score %.2f, next %.2f) → %s", who, best, second, res)
+        except Exception as e:  # noqa: BLE001
+            log.info("speaker-id learn failed: %s", e)
+
     async def speaker_name(self, wait: float = 1.5) -> str:
         """«Роман» / «Таня» / «незнакомый голос» / «голос не определён» for hand-offs."""
         if self.spk_task is None:
@@ -616,6 +639,7 @@ class Session:
                 with open(path[:-4] + ".json", "w") as f:
                     json.dump(meta, f, ensure_ascii=False)
             await self.b.hass.async_add_executor_job(_write_spk)
+        await self._spk_learn(reason)
         if self.history:
             self.b.last_context = (time.monotonic(), self.history[-8:])
         self.b.dev.session_end()
@@ -783,6 +807,7 @@ class Session:
     # ---- tools ------------------------------------------------------------------------
     async def _tool(self, name: str, call_id: str, args: dict):
         if name != "end_conversation":
+            self.did_action = True
             self.history.append(f"Ты вызвала {name}({json.dumps(args, ensure_ascii=False)})")
         if name == "end_conversation":
             quote = (args.get("quote") or "").strip()
