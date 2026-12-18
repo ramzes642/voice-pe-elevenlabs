@@ -85,8 +85,9 @@ TOOL_HERMES = {
     "description": "Передать задачу главному ассистенту Гермесу. Используй для всего, что НЕ про управление "
                    "умным домом: напомнить о чём-то, записать дело или покупку в список, что осталось сделать, "
                    "планы, заказы, поиск информации, любые длинные или многошаговые задачи, а также если "
-                   "команду не получилось выполнить другими инструментами. После вызова скажи коротко: "
-                   "«Передала Гермесу, мяу!».",
+                   "команду не получилось выполнить другими инструментами. Вызывай СРАЗУ, ничего не говоря "
+                   "до вызова. После вызова скажи только «Передала Гермесу!» — ни слова больше, после этого "
+                   "колонка сама отключится.",
     "parameters": {"type": "object", "properties": {
         "task": {"type": "string", "description": "задача полностью, со всеми деталями, которые назвал пользователь"}},
         "required": ["task"]},
@@ -280,6 +281,7 @@ class Session:
         self.pending_end: str | None = None   # end the session once the confirmation has played
         self.pending_end_at = 0.0
         self.pending_end_audio_at = 0.0
+        self.pending_end_force = False        # hand-off to Hermes: end even if the echo looks like speech
         self.last_user_text_at = 0.0
         self.last_user_nwords = 0
         self.last_agent_text = ""
@@ -607,10 +609,11 @@ class Session:
                 return {"ok": False, "error": "пустая задача — скажи «М?»"}
             self._to_hermes("ДЕЛЕГИРОВАНО ТЕБЕ", heard, f"Задача от колонки: {task}")
             res = {"ok": True, "response_type": "action_done",
-                   "say": "Скажи одной короткой фразой, что передала Гермесу, например «Передала Гермесу, мяу!»."}
+                   "say": "Скажи ровно «Передала Гермесу!» и больше ничего."}
             if self.b.end_after_action:
                 armed = self.pending_end is not None
                 self.pending_end = "handed to hermes"
+                self.pending_end_force = True
                 self.pending_end_at = time.monotonic()
                 self.pending_end_audio_at = 0.0
                 if not armed:
@@ -1008,6 +1011,7 @@ class Session:
             if time.monotonic() > deadline:
                 log.info("end-after-action: no confirmation within 25 s — leaving it to the idle timer")
                 self.pending_end = None
+                self.pending_end_force = False
                 return
             if self.oai.response_active or self.oai.tool_busy:
                 continue               # the model is still talking or calling tools («по очереди»)
@@ -1022,7 +1026,9 @@ class Session:
         # confirmation started playing means the user went on talking.
         baseline = (self.pending_end_audio_at or self.pending_end_at) + 0.3
         continued = self.last_user_text_at > baseline and self.last_user_nwords >= 2   # «Габл.» is echo, not talk
-        if self.pending_end is None or self.ending or self.oai.in_speech or continued:
+        force = self.pending_end_force
+        self.pending_end_force = False
+        if self.pending_end is None or self.ending or (not force and (self.oai.in_speech or continued)):
             log.info("end-after-action skipped: user continued")
             self.pending_end = None
             return
