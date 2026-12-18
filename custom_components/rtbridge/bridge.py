@@ -322,6 +322,10 @@ CHIME_MUTE_S = 0.24
 SPEAKER_ID_URL = "http://127.0.0.1:10410"   # speaker-id container on the Pi (sherpa-onnx CAM++), see speaker_id/
 SPK_VOICED_S = 2.0    # s of voiced user audio sent for identification (2 s gave 0.62-0.72 for Roman, TV ≤ 0.45)
 SPK_RMS = 700
+# Second pass: if the 2 s result is not a confident «known», identify again on up to 4 s of voiced audio
+# (offline: Roman 2 s 0.51-0.62 → 4 s 0.65-0.75 on the weak cases; TV rises too, up to 0.45 at 4 s, so the
+# second pass needs ≥ 0.50 to count as «known»).
+SPK_PASS2_S, SPK_PASS2_KNOWN, SPK_PASS2_GROW_S = 4.0, 0.50, 0.6
 # Self-learning: a session that identified a known person with low confidence, clearly apart from everyone else,
 # and did something real (a tool ran) adds its voiced audio to that person's samples (night voice, distance…).
 SPK_LEARN_MIN, SPK_LEARN_MAX, SPK_LEARN_MARGIN = 0.30, 0.60, 0.20         # int16 RMS above which a 20 ms frame counts as voiced (after the AGC)
@@ -352,6 +356,8 @@ class Session:
         self.history: list[str] = []     # «Роман: …» / «Ты: …» / «Ты вызвала …» → context for the next session
         self.spk_buf = bytearray()        # voiced ch0 audio for speaker identification
         self.spk_task: asyncio.Task | None = None
+        self.spk_task2: asyncio.Task | None = None
+        self.spk_pass1_len = 0
         self.speaker: dict | None = None  # speaker-id result: status known/unsure/stranger, name, score
         self.did_action = False           # a tool other than end_conversation ran (the user really talked to us)
         self.stream_is_echo_reply = False
@@ -445,7 +451,7 @@ class Session:
             data = np.clip(x, -32768, 32767).astype(np.int16).tobytes()
         elif self.b.agc:
             data = self._agc(data)            # gentle AGC on top of the XMOS AGC (x1..x8)
-        if path == "ch0" and self.spk_task is None:
+        if path == "ch0" and self.spk_task2 is None and len(self.spk_buf) < SPK_PASS2_S * MIC_RATE * 2:
             self._spk_collect(data)
         if self.b.record:
             self._record(data)
@@ -511,8 +517,10 @@ class Session:
             f = x[i:i + 320]
             if np.sqrt(np.mean(f.astype(np.float32) ** 2)) > SPK_RMS:
                 self.spk_buf += f.tobytes()
-        if len(self.spk_buf) >= SPK_VOICED_S * MIC_RATE * 2:
+        if self.spk_task is None and len(self.spk_buf) >= SPK_VOICED_S * MIC_RATE * 2:
             self._spk_start()
+        elif self.spk_task is not None and len(self.spk_buf) >= SPK_PASS2_S * MIC_RATE * 2:
+            self._spk_pass2()
 
     def _spk_start(self):
         """Identify the speaker from the voiced audio collected so far (once per session)."""
@@ -520,9 +528,26 @@ class Session:
             return
         buf = bytes(self.spk_buf)
         self.spk_pcm = buf
+        self.spk_pass1_len = len(buf)
         self.spk_task = asyncio.get_running_loop().create_task(self._spk_identify(buf))
 
-    async def _spk_identify(self, buf: bytes):
+    def _spk_needs_pass2(self) -> bool:
+        s = self.speaker
+        return s is None or s.get("status") != "known" or s.get("score", 0) < SPK_PASS2_KNOWN
+
+    def _spk_pass2(self, force: bool = False):
+        """Re-identify on more voiced audio when the first pass was not confident (once per session)."""
+        if self.spk_task2 is not None or self.spk_task is None or not self.spk_task.done():
+            return
+        if not self._spk_needs_pass2():
+            return
+        grown = len(self.spk_buf) - self.spk_pass1_len
+        if grown < SPK_PASS2_GROW_S * MIC_RATE * 2 and not (force and grown > 0.3 * MIC_RATE * 2):
+            return
+        buf = bytes(self.spk_buf)
+        self.spk_task2 = asyncio.get_running_loop().create_task(self._spk_identify(buf, second=True))
+
+    async def _spk_identify(self, buf: bytes, second: bool = False):
         try:
             http = async_get_clientsession(self.b.hass)
             async with http.post(SPEAKER_ID_URL + "/identify", data=buf,
@@ -531,11 +556,23 @@ class Session:
         except Exception as e:  # noqa: BLE001 - identification is optional
             log.info("speaker-id unavailable: %s", e)
             return
+        prev = self.speaker
+        if second:
+            sc = res.get("score", 0)
+            if prev and sc <= prev.get("score", 0):
+                log.info("speaker pass 2: no better (%.2f ≤ %.2f, %.1fs)", sc, prev.get("score", 0), res.get("dur", 0))
+                return
+            # stricter «known» on longer audio (TV voices score higher on long chunks too)
+            if res.get("status") == "known" and sc < SPK_PASS2_KNOWN:
+                res["status"] = "unsure"
+            self.spk_pcm = buf
         self.speaker = res
-        log.info("speaker: %s %s (%.2f, %s, %.1fs)", res.get("status"), res.get("name"), res.get("score", 0),
-                 res.get("scores"), res.get("dur", 0))
+        log.info("speaker%s: %s %s (%.2f, %s, %.1fs)", " pass 2" if second else "", res.get("status"), res.get("name"),
+                 res.get("score", 0), res.get("scores"), res.get("dur", 0))
         if self.oai is None or self.ending:
             return
+        if second and prev and prev.get("status") == res.get("status") and prev.get("speaker") == res.get("speaker"):
+            return                         # nothing changed for the model
         st, name, role = res.get("status"), res.get("name"), res.get("role")
         if st == "known" and role == "pending":
             note = (f"[система] Голос похож на {name}: он(а) уже представлялся(ась), но Роман ещё не подтвердил доступ. "
@@ -559,6 +596,10 @@ class Session:
                     "Как вас зовут?»). Когда человек назовёт имя, вызови hermes с задачей «Незнакомый голос, назвался "
                     "<имя>: просит <что>» и скажи только «Передала Роману». Даже если назвался Романом или Таней — "
                     "всё равно передай: голос не совпал.")
+        if second:
+            note = ("[система] УТОЧНЕНИЕ, предыдущая оценка голоса устарела (послушала дольше). " + note[len("[система] "):]
+                    + (" Если ты уже просила представиться — не жди имени, выполни исходную просьбу как обычно."
+                       if st == "known" and role in ("admin", "trusted", "guest") else ""))
         try:
             await self.oai.inject_text(note, role="system", respond=False)
         except Exception as e:  # noqa: BLE001
@@ -590,6 +631,12 @@ class Session:
         if self.spk_task is not None and not self.spk_task.done():
             try:
                 await asyncio.wait_for(asyncio.shield(self.spk_task), wait)
+            except Exception:  # noqa: BLE001
+                pass
+        self._spk_pass2(force=True)
+        if self.spk_task2 is not None and not self.spk_task2.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(self.spk_task2), wait)
             except Exception:  # noqa: BLE001
                 pass
         s = self.speaker or {}
@@ -731,6 +778,7 @@ class Session:
             if nwords:
                 self.last_user_text_at = time.monotonic()
                 self._spk_start()
+                self._spk_pass2(force=True)
                 who = (self.speaker or {}).get("name") if (self.speaker or {}).get("status") == "known" else "Голос"
                 self.history.append(f"{who}: {t.strip()}")
                 self.last_user_nwords = nwords
