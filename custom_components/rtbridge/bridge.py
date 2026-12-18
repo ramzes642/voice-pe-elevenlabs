@@ -521,10 +521,11 @@ class Session:
                     await self.oai.force_turn()
                 # "Silence" = nobody is talking: not the user (VAD), not the model (response in
                 # flight), not the speaker (playback, which lags the audio stream by seconds).
-                # in_speech counts for at most 6 s: room noise can hold the server VAD in "speech"
-                # indefinitely, and a real sentence is committed by max_turn anyway.
+                # in_speech counts for up to max_turn: room noise can hold the server VAD in "speech"
+                # indefinitely, and force_turn commits the turn at max_turn. (It used to be capped at
+                # 6 s, below max_turn = 12 s: a 7-second sentence was cut off as «idle» mid-phrase.)
                 speaking = self.oai.in_speech and (self.oai.speech_started_at is None
-                                                   or time.monotonic() - self.oai.speech_started_at < 6.0)
+                                                   or time.monotonic() - self.oai.speech_started_at < self.b.max_turn + 1.0)
                 busy = speaking or self.oai.response_active or self.oai.tool_busy or self.b.dev.playing
                 quiet_since = max(self.oai.last_activity, self.b.dev.idle_since)
                 if not busy and time.monotonic() - quiet_since > self.b.idle_timeout:
