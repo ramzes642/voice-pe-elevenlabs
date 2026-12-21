@@ -26,6 +26,7 @@ venv/
 *.wav
 *.raw
 !docs/**/*.wav
+!custom_components/rtbridge/wake_chime.wav
 
 # bridge runtime artifacts
 bridge/out.*
