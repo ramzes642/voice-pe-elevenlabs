@@ -28,6 +28,8 @@ from .const import (DEFAULT_COMMAND_AGENT, DEFAULT_IDLE_TIMEOUT, DEFAULT_INSTRUC
                     OPT_HA_TOOL, OPT_IDLE_TIMEOUT, OPT_ECHO_GUARD, DEFAULT_ECHO_GUARD, DEFAULT_GREETING, OPT_TURN_STALL, DEFAULT_TURN_STALL, OPT_PLAYBACK_DUCK, DEFAULT_PLAYBACK_DUCK, OPT_START_MUTE, DEFAULT_START_MUTE, OPT_INSTRUCTIONS, OPT_LANGUAGE, OPT_MAX_SESSION, OPT_MIC_GAIN,
                     OPT_MODEL, OPT_VAD_EAGERNESS, OPT_VOICE, STREAM_PATH)
 from .device import VoicePE
+from .hermes import (DELIVERED, FAILED, REPORT_BUDGET, REPORT_DELAYS, VOICE_BUDGET, VOICE_DELAYS,
+                     deliver)
 from .http import Stream, new_stream
 from .openai_rt import RealtimeSession
 
@@ -138,8 +140,8 @@ TOOL_HERMES = {
                    "умным домом: напомнить о чём-то, записать дело или покупку в список, что осталось сделать, "
                    "планы, заказы, поиск информации, любые длинные или многошаговые задачи, а также если "
                    "команду не получилось выполнить другими инструментами. Вызывай СРАЗУ, ничего не говоря "
-                   "до вызова. После вызова скажи только «Передала Гермесу!» — ни слова больше, после этого "
-                   "колонка сама отключится.",
+                   "до вызова. Если результат ok=true, скажи только «Передала Гермесу!» — ни слова больше, после "
+                   "этого колонка сама отключится. Если ok=false, задача НЕ передана: скажи фразу из поля say.",
     "parameters": {"type": "object", "properties": {
         "task": {"type": "string", "description": "задача полностью, со всеми деталями, которые назвал пользователь"}},
         "required": ["task"]},
@@ -907,7 +909,16 @@ class Session:
             heard = " / ".join(self.user_text[-2:]) if self.user_text else ""
             if not task and not heard:
                 return {"ok": False, "error": "пустая задача — скажи «М?»"}
-            self._to_hermes("ДЕЛЕГИРОВАНО ТЕБЕ", heard, f"Задача от колонки: {task}")
+            # Its own task: closing the session cancels this handler, but must not cancel the hand-off.
+            outcome = await asyncio.shield(self.b.hass.async_create_task(
+                self._send_hermes("ДЕЛЕГИРОВАНО ТЕБЕ", heard, f"Задача от колонки: {task}", VOICE_DELAYS, VOICE_BUDGET)))
+            if outcome != DELIVERED:
+                self.history.append("Гермес не подтвердил получение этой задачи")
+                # The session stays open, so the user can react; the idle timer closes it.
+                return {"ok": False, "error": "задача не передана" if outcome == FAILED else "Гермес не подтвердил получение",
+                        "say": ("Скажи ровно «Не получилось передать, попробуй позже.» и больше ничего." if outcome == FAILED else
+                                "Скажи ровно «Гермес не ответил, не уверена, что он получил.» и больше ничего.")
+                               + " Не вызывай hermes снова, пока пользователь сам не попросит."}
             res = {"ok": True, "response_type": "action_done",
                    "say": "Скажи ровно «Передала Гермесу!» и больше ничего."}
             if self.b.end_after_action:
@@ -976,22 +987,27 @@ class Session:
         return {"error": f"unknown tool {name}", "_no_response": True}
 
     def _to_hermes(self, what: str, heard: str, details: str) -> None:
-        """Fire-and-forget: queue the exchange for the main Hermes agent (rest_command.hermes_trip)."""
+        """Report something already done to Hermes in the background; nobody waits for the result."""
+        self.b.hass.async_create_background_task(
+            self._send_hermes(what, heard, details, REPORT_DELAYS, REPORT_BUDGET), name="rtbridge-hermes-report")
+
+    async def _send_hermes(self, what: str, heard: str, details: str, delays: tuple[float, ...], budget: float) -> str:
+        """Send the exchange to the main Hermes agent (rest_command.hermes_trip) → DELIVERED / FAILED / UNCONFIRMED."""
         hass = self.b.hass
         if not hass.services.has_service("rest_command", "hermes_trip"):
             log.warning("hermes hand-off skipped: rest_command.hermes_trip is not configured")
-            return
-        async def _send():
-            who = await self.speaker_name()
-            text = (f"ГОЛОС (колонка «Солнце моё», говорит: {who}, сессия {self.id}) — {what}. "
-                    f"Сказано: «{heard[:800]}». {details[:900]}")
-            try:
-                await hass.services.async_call("rest_command", "hermes_trip",
-                                               {"kind": "voice", "by_car": False, "text": text}, blocking=True)
-                log.info("hermes ← %s [%s]: %s", what, who, heard[:120])
-            except Exception as e:  # noqa: BLE001 - never break the voice session
-                log.warning("hermes hand-off failed: %s", e)
-        hass.async_create_task(_send())
+            return FAILED
+        who = await self.speaker_name()
+        text = (f"ГОЛОС (колонка «Солнце моё», говорит: {who}, сессия {self.id}) — {what}. "
+                f"Сказано: «{heard[:800]}». {details[:900]}")
+        outcome = await deliver(lambda: hass.services.async_call(
+            "rest_command", "hermes_trip", {"kind": "voice", "by_car": False, "text": text},
+            blocking=True, return_response=True), delays, budget)
+        if outcome == DELIVERED:
+            log.info("hermes ← %s [%s]: %s", what, who, heard[:120])
+        else:
+            log.error("hermes hand-off %s: %s [%s]: %s", outcome, what, who, heard[:120])
+        return outcome
 
     async def _ha_command(self, command: str) -> dict:
         """Hand the phrase to a HA conversation agent (built-in intents or any other agent)."""

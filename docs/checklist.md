@@ -125,6 +125,11 @@ Goal: «солнце моё» → live full-duplex conversation through the ко
       being rewritten to «дворик освещение»), device_control refuses generic names («Свет» is the
       toilet switch), STOP is sent ≥0.5 s after the stream is closed (device WDT crash in lwIP when
       STOP tore the socket down under its own read), announcement that never starts → player idle.
+- [~] Hermes hand-off lost tasks silently (2026-12-19..21, HA could not resolve the Hermes host): `hermes.py`
+      now waits for the webhook's HTTP status, retries only when the message certainly did not get
+      through, and the speaker says when it failed. Tests: `tests/test_hermes.py`. Not deployed yet.
+      Open: why DNS was broken in the HA container after the Pi reboot
+- [x] `wake_chime.wav` (chime template) added to git: `make ha-deploy` (`rsync --delete`) would have removed it
 - [ ] Tune first-response latency (semantic VAD eagerness), persona, wolt as a tool
 - [ ] Fallback to HA when rtbridge is down (patched fw keeps no fallback pointer — HA gets the
       device back only on its next reconnect)
