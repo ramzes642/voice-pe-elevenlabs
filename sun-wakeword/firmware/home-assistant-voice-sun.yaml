@@ -1811,6 +1811,38 @@ select:
           id(hey_jarvis).set_probability_cutoff(212);
           id(hey_mycroft).set_probability_cutoff(237);
         }
+  # rtbridge: which output of the XMOS pipeline each microphone channel carries: NONE (raw microphone) → AEC (our own
+  # voice subtracted) → IC (+ interference cancelled) → NS (+ noise suppressed) → AGC (+ automatic gain). Switched by the
+  # bridge, for tests of hearing «стоп» over the speaker's own voice. Back to the defaults after a reboot.
+  # The options are in the order of voice_kit::PipelineStages.
+  - platform: template
+    name: "Mic channel 0 stage"
+    id: mic_channel_0_stage
+    optimistic: true
+    restore_value: false
+    entity_category: config
+    disabled_by_default: true
+    options: ["NONE", "AEC", "IC", "NS", "AGC"]
+    initial_option: "AGC"
+    on_value:
+      - lambda: |-
+          id(voice_kit_component).set_channel_0_stage(static_cast<voice_kit::PipelineStages>(i));
+          if (id(voice_kit_component).is_ready())  // while booting voice_kit writes them itself
+            id(voice_kit_component).write_pipeline_stages();
+  - platform: template
+    name: "Mic channel 1 stage"
+    id: mic_channel_1_stage
+    optimistic: true
+    restore_value: false
+    entity_category: config
+    disabled_by_default: true
+    options: ["NONE", "AEC", "IC", "NS", "AGC"]
+    initial_option: "NS"
+    on_value:
+      - lambda: |-
+          id(voice_kit_component).set_channel_1_stage(static_cast<voice_kit::PipelineStages>(i));
+          if (id(voice_kit_component).is_ready())
+            id(voice_kit_component).write_pipeline_stages();
 
 voice_assistant:
   id: va

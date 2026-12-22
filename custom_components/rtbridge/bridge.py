@@ -34,6 +34,7 @@ from .hermes import (DELIVERED, FAILED, REPORT_BUDGET, REPORT_DELAYS, VOICE_BUDG
                      deliver)
 from .http import Stream, new_stream
 from .openai_rt import RealtimeSession
+from .stop_test import StopTest, arm as arm_stop_test, wants_test
 from .transcript import ECHO, EMPTY, FRAGMENT, classify, is_stop, word_count
 from .wake_clip import WakeClip, guess, save as save_wake_clip
 
@@ -688,7 +689,8 @@ class Session:
             self.rec = bytearray()          # collected in memory, written at session end off the loop
         self.rec += data
 
-    async def end(self, reason: str):
+    async def end(self, reason: str, hand_over: bool = False):
+        """`hand_over`: the device goes on streaming, for the StopTest that follows."""
         if self.ending:
             return
         self.ending = True
@@ -724,11 +726,12 @@ class Session:
         await self._spk_learn(reason)
         if self.history:
             self.b.last_context = (time.monotonic(), self.history[-8:])
-        self.b.dev.session_end()
-        self.b.hass.bus.async_fire("rtbridge_session", {"state": "idle", "session": self.id, "reason": reason,
-                                                         "heard_voice": bool(self.user_text),
-                                                         "speaker": (self.speaker or {}).get("name") or "",
-                                                         "speaker_status": (self.speaker or {}).get("status") or ""})
+        if not hand_over:
+            self.b.dev.session_end()
+            self.b.hass.bus.async_fire("rtbridge_session", {"state": "idle", "session": self.id, "reason": reason,
+                                                             "heard_voice": bool(self.user_text),
+                                                             "speaker": (self.speaker or {}).get("name") or "",
+                                                             "speaker_status": (self.speaker or {}).get("status") or ""})
         for t in self._tasks:
             if t is not asyncio.current_task():
                 t.cancel()
@@ -790,9 +793,12 @@ class Session:
         agent_text = {"cur": ""}
 
         def on_audio(pcm: bytes):
+            if self._stop_task:
+                return                           # already leaving
             u = self.utterance
-            if u and u.overlapped and not u.done and not self.oai.response_own:
-                # An answer to what may be our own echo: it is ready ~0.3 s before the transcript that tells.
+            if u and (u.overlapped or self.b.stop_test) and not u.done and not self.oai.response_own:
+                # An answer to what may be our own echo (or the request for the stop test): it is ready
+                # ~0.3 s before the transcript that tells.
                 if not self.held_reply:
                     self._tasks.append(asyncio.create_task(release_later(u)))
                 self.held_reply.append(pcm)
@@ -851,6 +857,9 @@ class Session:
                 return
             if kind != EMPTY and is_stop(t):
                 self._stop_task = asyncio.get_running_loop().create_task(self.end("stop word"))
+                return
+            if kind != EMPTY and self.b.stop_test and wants_test(t):
+                self._stop_task = asyncio.get_running_loop().create_task(self.b.start_stop_test())
                 return
             if kind != EMPTY:
                 if u is self.utterance:
@@ -1509,15 +1518,20 @@ class RtBridge:
         self.base_url = (o.get(OPT_AUDIO_BASE_URL) or get_url(hass, allow_external=False, allow_cloud=False,
                                                                 allow_ip=True, require_ssl=False)).rstrip("/")
         self.dev: VoicePE | None = None
-        self.session: Session | None = None
+        self.session: Session | StopTest | None = None
+        self.stop_test: list[tuple[str, str]] = []   # runs still to do, see stop_test.py
+        self._arming: asyncio.Task | None = None
 
     async def start(self):
         self.dev = VoicePE(self.entry.data[CONF_HOST], self.entry.data[CONF_NOISE_PSK],
                            on_start=self._on_start, on_audio=self._on_audio, on_stop=self._on_stop)
         await self.dev.start(await zeroconf.async_get_instance(self.hass))
+        self._arming = asyncio.create_task(arm_stop_test(self))
         log.info("rtbridge started for %s (audio via %s, commands → %s)", self.entry.data[CONF_HOST], self.base_url, self.command_agent)
 
     async def stop(self):
+        if self._arming:
+            self._arming.cancel()
         if self.session:
             await self.session.end("integration unloaded")
         if self.dev:
@@ -1532,6 +1546,13 @@ class RtBridge:
         self.hass.bus.async_fire("rtbridge_session", {"state": "listening", "session": self.session.id,
                                                       "wake_word": wake_word or ""})
         await self.session.start()
+
+    async def start_stop_test(self):
+        session = self.session
+        await session.end("stop test", hand_over=True)
+        if self.session is session:             # the device has not started over meanwhile
+            self.session = StopTest(self, self.stop_test[0])
+            await self.session.start()
 
     async def _on_audio(self, data: bytes, data2: bytes | None):
         if self.session and not self.session.ending:
