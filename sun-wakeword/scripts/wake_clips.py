@@ -9,10 +9,13 @@ pull and review need only the standard library. The bridge guesses a label from 
 These are recordings of the household: data/ is gitignored, keep it that way (the repo is public).
 """
 import argparse
+import array
 import http.server
+import io
 import json
 import subprocess
 import sys
+import wave
 import zlib
 from pathlib import Path
 
@@ -90,6 +93,19 @@ def clip_info(path: Path) -> dict:
     return {"name": path.stem, "guess": meta.get("guess"), "user": meta.get("user") or [], "answer": None}
 
 
+def audible(path: Path) -> bytes:
+    """The clip made loud enough to listen to: the model's channel is quiet, speech peaks near 1 % of full
+    scale. Only for the ears, the file (and so the training data) keeps the level the model heard."""
+    with wave.open(str(path)) as w:
+        params, pcm = w.getparams(), array.array("h", w.readframes(w.getnframes()))
+    gain = min(100.0, 20000 / max(1, max(map(abs, pcm), default=1)))
+    out = io.BytesIO()
+    with wave.open(out, "wb") as w:
+        w.setparams(params)
+        w.writeframes(array.array("h", (int(x * gain) for x in pcm)).tobytes())
+    return out.getvalue()
+
+
 class Review(http.server.BaseHTTPRequestHandler):
     def _send(self, body: bytes, ctype: str, code: int = 200):
         self.send_response(code)
@@ -110,7 +126,7 @@ class Review(http.server.BaseHTTPRequestHandler):
                               "application/json")
         clip = self._names().get(self.path.removeprefix("/clip/").removesuffix(".wav"))
         if clip:
-            return self._send(clip.read_bytes(), "audio/wav")
+            return self._send(audible(clip), "audio/wav")
         self._send(b"not found", "text/plain", 404)
 
     def do_POST(self):
