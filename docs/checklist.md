@@ -150,8 +150,12 @@ Goal: «солнце моё» → live full-duplex conversation through the ко
       (pull / review / score) → `prepare_wake_clips.py` (sun-wakeword/README.md 5.1). Flashed and
       confirmed live 2026-12-22 (2 of 2 wakes saved whole, the model scores them 1.0 offline). Next: collect
       30-50 false wakes, retrain
-- [ ] The speaker talked to its own echo for 30 s after «Готово» (2026-12-22 00:57 UTC: «Отлично, я тоже на связи» came back
-      as USER «Лиза, я тоже на связи» and was not recognised as echo)
+- [~] The speaker talked to its own echo for 30 s after «Готово» (2026-12-22 00:57 UTC). Echo is now judged by when
+      the speech BEGAN (over our playback), not by when its transcript arrived, and tolerates misheard words; the
+      session waits for that transcript before deciding that the user goes on; the answer to an echo is held back
+      and dropped instead of cancelled too late; the echo is removed from the model's context.
+      `tests/test_transcript.py`, `tests/test_openai_rt.py` + a replay against a fake server. Confirm by voice.
+      Cost: one or two words said over the speaker are ignored unless they are a command («стоп», «выключи…»)
 - [x] Firmware YAML in git was older than the one on the device (mic start 800 ms after the chime, live: 100 ms)
 - [ ] Tune first-response latency (semantic VAD eagerness), persona, wolt as a tool
 - [ ] Fallback to HA when rtbridge is down (patched fw keeps no fallback pointer — HA gets the

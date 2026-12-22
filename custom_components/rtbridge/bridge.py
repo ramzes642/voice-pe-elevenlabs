@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import time
+from dataclasses import dataclass
 
 import aiohttp
 import numpy as np
@@ -335,9 +336,22 @@ SPK_LEARN_MIN, SPK_LEARN_MAX, SPK_LEARN_MARGIN = 0.30, 0.60, 0.20         # int1
 CONTEXT_S = 120.0     # the previous conversation is passed to the next one if it ended less than this ago
 NO_VOICE_S = 3.5      # s after the wake word with no speech → false wake (real requests start within 2.8 s)
 NO_VOICE_READY_S = 1.5   # … but at least this long after OpenAI connected and got the held audio
+ECHO_TAIL_S = 0.4       # speech that begins this soon after playback is still the speaker's own voice
+REPLY_HOLD_S = 1.5      # max wait for the transcript before answering speech heard over our own voice
+ECHO_WAIT_S = 4.0       # max wait for the transcript of speech heard over the confirmation
 TRANSCRIPT_WAIT_S = 1.5  # speech just stopped: its transcript may still be on the way
 STRANGER_IDLE_S = 3.0    # silence limit when neither the voice nor any action says it is a real request
 CHIME_FADE_S = 0.03   # fade the user's audio back in instead of a hard zero → speech edge
+
+
+@dataclass
+class Utterance:
+    """What was going on when the VAD heard speech begin; the transcript comes seconds later."""
+    started: float
+    overlapped: bool          # the device was playing: most likely its own voice
+    agent_text: str           # what it was saying
+    agent_unfinished: bool    # … and that text was still on its way
+    done: bool = False        # transcript received
 
 
 class Session:
@@ -370,7 +384,9 @@ class Session:
         self.spk_pass1_len = 0
         self.speaker: dict | None = None  # speaker-id result: status known/unsure/stranger, name, score
         self.did_action = False           # a tool other than end_conversation ran (the user really talked to us)
-        self.stream_is_echo_reply = False
+        self.utterances: dict[str, Utterance] = {}   # by OpenAI item id
+        self.utterance: Utterance | None = None      # the latest one
+        self.held_reply: list[bytes] = []            # its answer, while it may still turn out to be an echo
         self.agc_env = 8000.0            # ch0 (XMOS AGC) speech sits around 0.25-0.9 FS; start near x2
         self.agc_gain = self.b.mic_gain
         self.noise_floor = 32767.0
@@ -772,6 +788,29 @@ class Session:
         agent_text = {"cur": ""}
 
         def on_audio(pcm: bytes):
+            u = self.utterance
+            if u and u.overlapped and not u.done and not self.oai.response_own:
+                # An answer to what may be our own echo: it is ready ~0.3 s before the transcript that tells.
+                if not self.held_reply:
+                    self._tasks.append(asyncio.create_task(release_later(u)))
+                self.held_reply.append(pcm)
+                return
+            play(pcm)
+
+        async def release_later(u: Utterance):
+            await asyncio.sleep(REPLY_HOLD_S)
+            if self.utterance is u and not u.done:
+                u.done = True                    # no transcript: better answer an echo than ignore a person
+                release_reply()
+
+        def release_reply():
+            held, self.held_reply = self.held_reply, []
+            for pcm in held:
+                play(pcm)
+            if held and not self.oai.response_active:
+                self.stream.close()              # it had been generated in full while held
+
+        def play(pcm: bytes):
             if self.stream is None or self.stream.closed:
                 if self.pending_end and not self.pending_end_audio_at:
                     self.pending_end_audio_at = time.monotonic()   # the confirmation starts playing
@@ -783,34 +822,34 @@ class Session:
             self.stream.push(pcm)
 
         def on_audio_done():
-            if self.stream:
+            if self.stream and not self.held_reply:
                 self.stream.close()
 
-        def on_speech_started():
+        def on_speech_started(item_id: str):
+            self.held_reply = []
+            self.utterance = self.utterances[item_id] = Utterance(
+                time.monotonic(), self.stream is not None and dev.recently_playing(ECHO_TAIL_S),
+                self.last_agent_text, self.oai.response_active)
             if self.stream and not self.stream.closed:
                 self.stream.close(discard=True)      # EOF ends the paced stream within ~lead s
             # No media_player STOP: every STOP of a chunked stream the device was still reading has
             # ended in an interrupt-WDT crash in lwIP (select waiter signalled on a freed socket).
             dev.user_speaking()
 
-        def on_user(t: str):
+        def on_user(t: str, item_id: str):
             log.info("USER:  %s", t); self.user_text.append(t)
-            started = (self.oai.speech_started_at if self.oai is not None else None) or time.monotonic()
-            kind = classify(t, self.last_agent_text, 0 < self.first_audio_at < started, dev.recently_playing(1.0))
-            if kind == ECHO:
-                log.info("echo of the agent's own speech ignored: %r", t)
+            u = self.utterances.pop(item_id, None) or Utterance(time.monotonic(), False, self.last_agent_text, False)
+            u.done = True
+            kind = classify(t, u.agent_text, 0 < self.first_audio_at < u.started, u.overlapped)
+            if kind in (ECHO, FRAGMENT):
+                log.info("echo of the agent's own speech ignored: %r" if kind == ECHO
+                         else "short fragment during playback ignored: %r", t)
                 self.user_text.pop()
-                if self.oai is not None:
-                    asyncio.get_running_loop().create_task(self.oai.cancel_response())
-                    if self.stream and not self.stream.closed and self.stream_is_echo_reply:
-                        self.stream.close(discard=True)
-                return
-            if kind == FRAGMENT and self.oai is not None:
-                log.info("short fragment during playback ignored: %r", t)
-                self.user_text.pop()
-                asyncio.get_running_loop().create_task(self.oai.cancel_response())
+                drop_reply(item_id, forget=True)
                 return
             if kind != EMPTY:
+                if u is self.utterance:
+                    release_reply()
                 self.last_user_text_at = time.monotonic()
                 self._spk_start()
                 self._spk_pass2(force=True)
@@ -820,13 +859,22 @@ class Session:
             elif self.oai is not None:
                 # Empty transcript = a VAD blip (echo tail, noise). The model tends to answer it with
                 # a hallucinated «Пока!» + end_conversation: cancel that response and drop its audio.
-                asyncio.get_running_loop().create_task(self.oai.cancel_response())
-                if self.stream and not self.stream.closed:
-                    self.stream.close(discard=True)
+                drop_reply(item_id)
+
+        def drop_reply(item_id: str, forget: bool = False):
+            if not self.oai.drop_reply(item_id, forget):
+                return
+            if self.held_reply:
+                self.held_reply = []             # nobody has heard any of it
+            elif self.stream:
+                self.stream.close(discard=True)
+                self.stream.discard = True       # complete but still being paced out: stop that too
 
         def on_agent(t: str):
             log.info("AGENT: %s", t); agent_text["cur"] = ""
             self.last_agent_text = t
+            if self.utterance and self.utterance.agent_unfinished:
+                self.utterance.agent_text, self.utterance.agent_unfinished = t, False
             if t.strip():
                 self.history.append(f"Ты: {t.strip()}")
 
@@ -1389,6 +1437,12 @@ class Session:
         reason = self.pending_end
         await self.b.dev.wait_playback_done(15)
         await asyncio.sleep(0.3)
+        # Speech that began while «Готово» was playing is most likely its echo. It used to keep every such
+        # session open, and the speaker went on talking to itself: wait for the transcript to tell.
+        u, waited = self.utterance, time.monotonic()
+        while (not self.pending_end_force and u and u.overlapped and not u.done and u is self.utterance
+               and time.monotonic() - waited < ECHO_WAIT_S):
+            await asyncio.sleep(0.1)
         # Keep the session only if the user really said something after the command (a non-empty
         # transcript) or is talking right now; a VAD blip from the echo of «Готово» does not count.
         # The command's own transcript arrives after the tool call — only text that came in after the

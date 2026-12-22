@@ -31,6 +31,22 @@ class ClassifyTest(unittest.TestCase):
         self.check(t.EMPTY, "А", "Свет включён.", True)
         self.check(t.FRAGMENT, "Жила была", "Свет включён.", True, True)
 
+    def test_misheard_echo(self):
+        # 2026-12-22 00:57 UTC: the speaker talked to itself for half a minute
+        self.check(t.ECHO, "Лиза, я тоже на связи.", "Отлично, я тоже на связи. Что нужно сделать или рассказать?", True, True)
+        self.check(t.FRAGMENT, "Лучше.", "Слушаю.", True, True)
+        self.check(t.FRAGMENT, "Здравствуйте.", "Я здесь. Говорите.", True, True)
+
+    def test_interrupting(self):
+        weather = "Сейчас на улице около 10 градусов, похоже на прохладный день."
+        self.check(t.SPEECH, "Стоп!", weather, True, True)
+        self.check(t.SPEECH, "Выключи свет", weather, True, True)
+        self.check(t.SPEECH, "Нет, я спрашивал какая погода завтра", weather, True, True)
+        self.check(t.SPEECH, "Да.", "Отметить как сделанное?", True, True)
+
+    def test_same_words_after_playback_are_a_person(self):
+        self.check(t.SPEECH, "А я тоже на связи, привет", "Отлично, я тоже на связи.", True)
+
     def test_command(self):
         self.check(t.SPEECH, "Выключи свет", "Не поняла", True)
 

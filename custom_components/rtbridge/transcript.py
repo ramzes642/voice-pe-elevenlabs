@@ -6,6 +6,9 @@ import re
 SPEECH, ECHO, FRAGMENT, EMPTY = "speech", "echo", "fragment", "empty"
 # What the transcriber tends to hear in the tail of the speaker's own voice.
 _ECHO_WORDS = {"готов", "ок", "да", "хорош"}
+# Short things worth interrupting the speaker for (its own words are caught as echo before this).
+_COMMAND = re.compile(r"включ|выключ|останов|\bстоп|хватит|замолч|громче|тише")
+_ANSWER = re.compile(r"\W*(да|нет|ага|давай|не надо)\b")
 
 
 def _words(x: str) -> set[str]:
@@ -17,20 +20,33 @@ def word_count(text: str) -> int:
     return len(re.findall(r"[^\W\d_]{2,}", text))
 
 
-def classify(text: str, last_agent_text: str, agent_spoke: bool, just_played: bool) -> str:
-    """`agent_spoke`: the speaker had said something in this session before this utterance began —
+def _similar(text: str, agent_text: str) -> bool:
+    """Is `text` a misheard piece of `agent_text`? Half of its words (at least two) are the same, e.g.
+    «Лиза, я тоже на связи» from «Отлично, я тоже на связи»."""
+    said, ours = _words(text), _words(agent_text)
+    same = len(said & ours)
+    return same >= 2 and same * 2 >= len(said)
+
+
+def classify(text: str, agent_text: str, agent_spoke: bool, overlapped: bool) -> str:
+    """`agent_text`: what the speaker was saying (or had said last) when this utterance began.
+    `agent_spoke`: the speaker had said something in this session before this utterance began —
     without that there is nothing to echo («М-да…» as the first words used to be dropped as echo).
-    `just_played`: the device is playing or stopped less than a second ago."""
+    `overlapped`: the utterance BEGAN while the device was playing. The time the transcript arrives
+    says nothing: that is 1.3-1.7 s later, when the device is long silent."""
+    question = agent_text.rstrip().endswith("?")
     if agent_spoke:
         words = _words(text)
         # After its own question «да» is most likely the answer.
-        extra = set() if last_agent_text.rstrip().endswith("?") else _ECHO_WORDS
-        if words and words <= _words(last_agent_text) | extra:
+        extra = set() if question else _ECHO_WORDS
+        if words and words <= _words(agent_text) | extra:
+            return ECHO
+        if overlapped and _similar(text, agent_text):
             return ECHO
     n = word_count(text)
-    # One or two words arriving while the device speaks (or just after) are its own voice or room
-    # noise («Жила была», «Садат маса»), and the model babbles on them.
-    if 0 < n <= 2 and just_played:
+    # One or two words that began while the device was speaking are its own voice misheard («Лучше» from
+    # «Слушаю») or room noise («Жила была», «Садат маса»), and the model babbles on them.
+    if 0 < n <= 2 and overlapped and not _COMMAND.search(text.lower()) and not (question and _ANSWER.match(text.lower())):
         return FRAGMENT
     if n:
         return SPEECH

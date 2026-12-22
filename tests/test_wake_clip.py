@@ -45,7 +45,7 @@ class WakeClipTest(unittest.TestCase):
             self.assertEqual(sorted(os.listdir(d)), ["20260102.json", "20260102.wav", "20260103.json", "20260103.wav"])
             with wave.open(os.path.join(d, "20260103.wav")) as w:
                 self.assertEqual((w.getframerate(), w.getnchannels(), w.getnframes()), (16000, 1, 1600))
-            self.assertEqual(json.load(open(os.path.join(d, "20260103.json"))), {"n": 3})
+            self.assertEqual(json.loads(pathlib.Path(d, "20260103.json").read_text()), {"n": 3})
 
 
 if __name__ == "__main__":
