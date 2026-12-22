@@ -148,7 +148,8 @@ Goal: «солнце моё» → live full-duplex conversation through the ко
 - [x] Bridge code reloads without an HA restart: `make ha-deploy ha-reload`
 - [x] That reload closed Home Assistant's shared Zeroconf (2026-12-22 01:06 UTC, first reload after the device had
       rebooted): no mDNS in all of HA, and pychromecast wrote 1 MB/s of errors to the log. aioesphomeapi took the shared
-      instance for its own; now it is handed over explicitly (`VoicePE.start`). An HA restart brings Zeroconf back
+      instance for its own; now it is handed over explicitly (`VoicePE.start`). An HA restart brings Zeroconf back.
+      Confirmed 2026-12-22 12:06 UTC in the same situation: mDNS and the log are fine
 - [~] Record what made the wake word fire, to retrain the model on false wakes: firmware keeps the last 2.56 s
       and sends it to the bridge → `wake_clips/` on the Pi → `sun-wakeword/scripts/wake_clips.py`
       (pull / review / score) → `prepare_wake_clips.py` (sun-wakeword/README.md 5.1). Flashed and
@@ -174,7 +175,8 @@ Goal: «солнце моё» → live full-duplex conversation through the ко
 - [~] A reply that had been generated in full could not be cut by the bridge (`Stream.close(discard=True)` did nothing once the
       stream was closed), and a long one is complete seconds before its end. The firmware covered it by stopping the player 1.5 s
       after its own «стоп», but a «стоп» caught only by the transcript let the reply run on. Fixed, `tests/test_http.py`;
-      not deployed yet
+      deployed 2026-12-22 12:06 UTC. To confirm: after the next «стоп» over a long reply the player goes idle within a second
+      (`media_player state: 1` in HA's log), it took two
 - [ ] Talking over a reply cuts it only while it is still being generated, so in its first seconds; later only «стоп» does.
       Extending it would also let an echo cut replies: measure how often the VAD fires on our own voice first
 - [x] What Home Assistant says through the speaker by itself (Hermes' answers, reminders) left the LED ring dark and could not
