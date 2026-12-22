@@ -22,7 +22,8 @@ SERIAL      ?= $(firstword $(wildcard /dev/cu.usbmodem*))
 PY          ?= hwtest/.venv/bin/python
 
 RPI_BUILD   := $(RPI_DIR)/.esphome/build/home-assistant-voice/.pioenvs/home-assistant-voice
-DOCKER      := sudo docker run --rm --network host -v $(RPI_DIR):/config -v $(RPI_DIR)/.esphome:/cache $(ESPHOME_IMG)
+DOCKER_RUN  := sudo docker run --rm --network host -v $(RPI_DIR):/config -v $(RPI_DIR)/.esphome:/cache
+DOCKER      := $(DOCKER_RUN) $(ESPHOME_IMG)
 OUT         := $(FW_DIR)/v$(V)
 
 .PHONY: help sync build upload flash artifacts flash-usb logs test clean-build bridge-deploy bridge-install bridge-restart bridge-stop bridge-logs bridge-loopback ha-deploy ha-reload stop-test ha-restart ha-logs
@@ -41,10 +42,12 @@ sync:
 	ssh $(RPI) 'sudo rsync -a --delete /tmp/fw_components/ $(RPI_DIR)/components/'
 	rsync -a $(FW_DIR)/sounds/ $(RPI):/tmp/fw_sounds/
 	ssh $(RPI) 'sudo mkdir -p $(RPI_DIR)/sounds && sudo rsync -a /tmp/fw_sounds/ $(RPI_DIR)/sounds/'
+	rsync -a --delete $(FW_DIR)/patches/ $(RPI):/tmp/fw_patches/
+	ssh $(RPI) 'sudo rsync -a --delete /tmp/fw_patches/ $(RPI_DIR)/patches/'
 
-## build: compile on the Pi (first build downloads the IDF toolchain, tens of minutes; later ones take minutes)
+## build: compile on the Pi with $(FW_DIR)/patches applied to ESPHome (first build downloads the IDF toolchain, tens of minutes; later ones take minutes)
 build: sync
-	ssh $(RPI) 'cd $(RPI_DIR) && $(DOCKER) compile $(FW_YAML)'
+	ssh $(RPI) 'cd $(RPI_DIR) && $(DOCKER_RUN) --entrypoint /config/patches/compile.sh $(ESPHOME_IMG) $(FW_YAML)'
 
 ## upload: OTA from the Pi to the device
 upload:

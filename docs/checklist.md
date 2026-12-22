@@ -169,6 +169,16 @@ Goal: «солнце моё» → live full-duplex conversation through the ко
       A lone «стоп» in the transcript ends the session at once (the model's «Пока» took 4.5 s).
       Ruled out: keeping the model on for the whole session (~55 false stops per hour of Russian speech), Vosk small-ru
       on the Pi (grammar mode hears «стоп» everywhere, free mode never).
+- [~] What Home Assistant says through the speaker by itself (Hermes' answers, reminders) left the LED ring dark and could not
+      be stopped by «стоп» (2026-12-22): the firmware switched both on only from the events of a bridge session. Now every HTTP
+      announcement does it (`media_player.on_announcement`); «стоп» leaves `[message]: Stopped by voice` in HA's log.
+      Hermes' own voice is not taken for «стоп» (at most 0.004 on four recorded messages, the cutoff is 0.07).
+      56 messages in 10 days: median 7 s, the longest 72 s. Confirm by voice
+- [~] Cause of the device crash on a media_player STOP found: ESP-IDF's pthread_join() takes any task notification for the
+      end of the thread, and ESPHome wakes its main loop with the same one on every API packet, so the reader was deleted in
+      the middle of select() (esphome#20125). A long message is still downloading while it plays, so «стоп», the centre
+      button or the next message would hit it. The fix of ESPHome 2026.10 (#20326) is backported in
+      `sun-wakeword/firmware/patches/`, applied by `make build`. Confirm on the device
 - [x] Would «стоп» be heard better with less XMOS processing (AEC only, without noise suppression)? No: the same «стоп» mixed
       into the echo left by each stage is caught 84 % (NS), 75 % (AEC), 84 % (IC) of the time at cutoff 0.1, and NS is the
       best for a quiet one. Without AEC nothing is heard. The stages stay as they were; the switch stays for tests

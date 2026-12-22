@@ -47,7 +47,8 @@ stage of the XMOS processing, into `<config>/stop_test/`. Details in `stop_test.
 Session start: the first 1.3 s of the mic feed are held back; the wake chime is located in them
 with a spectral template (`chime.py` + `wake_chime.wav`, must match the chime the firmware plays)
 and everything up to its end is zeroed, then the feed is sent. The bridge never sends a media_player STOP (it crashed the
-device); closing the paced HTTP stream ends playback within about a second.
+device; the cause and the fix are in `sun-wakeword/firmware/patches/`); closing the paced HTTP stream ends playback within
+about a second.
 
 Guards around tool calls: an action tool waits up to 1.5 s for the user's transcript and refuses
 if it carries no action verb; on/off polarity follows the transcript when the model heard the

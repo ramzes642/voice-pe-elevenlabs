@@ -1,0 +1,85 @@
+https://github.com/esphome/esphome/pull/20326 (in ESPHome since 2026.10.0), ported to 2026.5.
+
+Stopping a stream that is still being downloaded crashed the device (https://github.com/esphome/esphome/issues/20125).
+media_player.stop joins the reader's thread from the main loop, and pthread_join() of ESP-IDF takes any task
+notification for the exit of the thread, while ESPHome wakes its main loop with the same notification on every packet
+on an API socket. The reader was then deleted in the middle of select(). Here the main loop gets a notification of
+its own; that needs CONFIG_FREERTOS_TASK_NOTIFICATION_ARRAY_ENTRIES: "2" in the YAML.
+
+--- a/esphome/core/main_task.h
++++ b/esphome/core/main_task.h
+@@ -19,12 +19,25 @@
+ 
+ extern TaskHandle_t esphome_main_task_handle;
+ 
++#ifdef USE_ESP32
++/// ESP-IDF waits on index 0 from the main task (e.g. pthread_join() uses an unfiltered
++/// xTaskNotifyWait), so main-loop wakes on index 0 would end those waits early.
++enum { ESPHOME_MAIN_TASK_NOTIFY_INDEX = 1 };
++#if configTASK_NOTIFICATION_ARRAY_ENTRIES < 2
++#error "CONFIG_FREERTOS_TASK_NOTIFICATION_ARRAY_ENTRIES must be at least 2"
++#endif
++#endif
++
+ /// Wake the main loop task from another FreeRTOS task. NOT ISR-safe.
+ /// always_inline so callers placed in IRAM do not reference a flash-resident copy.
+ __attribute__((always_inline)) static inline void esphome_main_task_notify() {
+   TaskHandle_t task = esphome_main_task_handle;
+   if (task != NULL) {
++#ifdef USE_ESP32
++    xTaskNotifyGiveIndexed(task, ESPHOME_MAIN_TASK_NOTIFY_INDEX);
++#else
+     xTaskNotifyGive(task);
++#endif
+   }
+ }
+ 
+@@ -33,10 +46,23 @@
+     BaseType_t *px_higher_priority_task_woken) {
+   TaskHandle_t task = esphome_main_task_handle;
+   if (task != NULL) {
++#ifdef USE_ESP32
++    vTaskNotifyGiveIndexedFromISR(task, ESPHOME_MAIN_TASK_NOTIFY_INDEX, px_higher_priority_task_woken);
++#else
+     vTaskNotifyGiveFromISR(task, px_higher_priority_task_woken);
++#endif
+   }
+ }
+ 
++/// Block the main loop task until it is woken or the timeout expires.
++__attribute__((always_inline)) static inline void esphome_main_task_wait(TickType_t ticks) {
++#ifdef USE_ESP32
++  ulTaskNotifyTakeIndexed(ESPHOME_MAIN_TASK_NOTIFY_INDEX, pdTRUE, ticks);
++#else
++  ulTaskNotifyTake(pdTRUE, ticks);
++#endif
++}
++
+ #ifdef __cplusplus
+ }
+ #endif
+--- a/esphome/core/lwip_fast_select.c
++++ b/esphome/core/lwip_fast_select.c
+@@ -189,10 +189,7 @@
+       esphome_wake_ota_component_any_context();
+     }
+ #endif
+-    TaskHandle_t task = esphome_main_task_handle;
+-    if (task != NULL) {
+-      xTaskNotifyGive(task);
+-    }
++    esphome_main_task_notify();
+   }
+ }
+ 
+--- a/esphome/core/wake/wake_freertos.h
++++ b/esphome/core/wake/wake_freertos.h
+@@ -51,7 +51,7 @@
+     yield();
+     return;
+   }
+-  ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(ms));
++  esphome_main_task_wait(pdMS_TO_TICKS(ms));
+ }
+ }  // namespace internal
+ 

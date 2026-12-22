@@ -340,8 +340,12 @@ ssh rpi 'sudo cp /tmp/sun.tflite /tmp/sun.json /opt/wake_words/sun/ && \
 
 ```bash
 ssh rpi 'cd /opt && sudo docker run --rm -v /opt:/config -v /opt/.esphome:/cache \
-  ghcr.io/esphome/esphome:latest compile home-assistant-voice-sun.yaml'
+  --entrypoint /config/patches/compile.sh ghcr.io/esphome/esphome:latest home-assistant-voice-sun.yaml'
 ```
+
+`compile.sh` накладывает `firmware/patches/*.patch` на ESPHome внутри контейнера и собирает (`make sync` кладёт их в
+`/opt/patches`). Сборка без патчей, например из ESPHome dashboard, остановится с ошибкой про
+`ESPHOME_MAIN_TASK_NOTIFY_INDEX`: такая прошивка падала бы на «стоп».
 
 Первая сборка качает тулчейн IDF и идёт долго (десятки минут на малине), последующие — минуты.
 
@@ -385,6 +389,10 @@ esptool.py --chip esp32s3 --port /dev/ttyACM0 write_flash 0x0 firmware/v14/firmw
 5. `media_player.announcement_pipeline.format: NONE` — включает все кодеки (rtbridge стримит WAV).
 6. `voice_assistant.wake_capture_microphone` + `id(va).capture_wake()` в `on_wake_word_detected` — запись
    момента срабатывания (раздел 5.1). Источник должен совпадать с `micro_wake_word.microphone`.
+7. `media_player.on_announcement` / `on_state` + `control_leds` — всё, что Home Assistant произносит через колонку сам
+   (ответы Hermes, напоминания), крутит кольцо и останавливается словом «стоп», как ответ внутри разговора.
+8. `patches/esphome-20326.patch` — исправление самого ESPHome (вошло в 2026.10.0): `media_player.stop` на ещё не
+   докачанном сообщении перезагружал колонку. При переходе на 2026.10+ патч перестанет накладываться, тогда его удалить.
 
 `sun.json`: `probability_cutoff: 0.65` (перекрывается пресетом из YAML при старте),
 `sliding_window_size: 10`, `tensor_arena_size: 30000`.
