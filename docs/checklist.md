@@ -127,12 +127,14 @@ Goal: «солнце моё» → live full-duplex conversation through the ко
       STOP tore the socket down under its own read), announcement that never starts → player idle.
 - [~] Hermes hand-off lost tasks silently (2026-12-19..21, HA could not resolve the Hermes host): `hermes.py`
       now waits for the webhook's HTTP status, retries only when the message certainly did not get
-      through, and the speaker says when it failed. Tests: `tests/test_hermes.py`. Not deployed yet.
+      through, and the speaker says when it failed. Tests: `tests/test_hermes.py`. Deployed 2026-12-21,
+      not yet confirmed by voice.
       Open: why DNS was broken in the HA container after the Pi reboot
 - [x] `wake_chime.wav` (chime template) added to git: `make ha-deploy` (`rsync --delete`) would have removed it
 - [~] Wake chime leaked into the mic feed in every session (30 of 30 recordings): the match lands 0.05-0.25 s
       late. Now everything up to the chime end is muted, plus 0.1 s of ringing unless the user is already
-      talking (`chime.cut_end`, `tests/test_chime.py`). Not deployed yet
+      talking (`chime.cut_end`, `tests/test_chime.py`)
+- [~] «М?» replaced with «Не поняла»; small talk gets a short normal reply. Check both by voice
 - [ ] Tune first-response latency (semantic VAD eagerness), persona, wolt as a tool
 - [ ] Fallback to HA when rtbridge is down (patched fw keeps no fallback pointer — HA gets the
       device back only on its next reconnect)

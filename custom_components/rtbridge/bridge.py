@@ -911,7 +911,7 @@ class Session:
             task = (args.get("task") or "").strip()
             heard = " / ".join(self.user_text[-2:]) if self.user_text else ""
             if not task and not heard:
-                return {"ok": False, "error": "пустая задача — скажи «М?»"}
+                return {"ok": False, "error": "пустая задача — скажи «Не поняла»"}
             # Its own task: closing the session cancels this handler, but must not cancel the hand-off.
             outcome = await asyncio.shield(self.b.hass.async_create_task(
                 self._send_hermes("ДЕЛЕГИРОВАНО ТЕБЕ", heard, f"Задача от колонки: {task}", VOICE_DELAYS, VOICE_BUDGET)))
@@ -946,7 +946,7 @@ class Session:
                 said = self.user_text[-1].lower().replace("ё", "е")
                 if not _ACTION_RE.search(said):
                     log.warning("%s refused: no action verb in %r", name, self.user_text[-1])
-                    return {"ok": False, "error": f"в реплике «{self.user_text[-1]}» нет команды — не выполняй, скажи «М?»"}
+                    return {"ok": False, "error": f"в реплике «{self.user_text[-1]}» нет команды — не выполняй, скажи «Не поняла»"}
                 # «включи» / «выключи» sound alike to the realtime model; the transcriber gets them
                 # right far more often. If they disagree on on/off, trust the transcript.
                 want = _polarity(said)
