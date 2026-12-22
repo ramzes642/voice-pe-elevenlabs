@@ -136,7 +136,8 @@ Goal: «солнце моё» → live full-duplex conversation through the ко
       talking (`chime.cut_end`, `tests/test_chime.py`)
 - [~] «М?» replaced with «Не поняла»; small talk gets a short normal reply (confirmed by voice). «Не поняла» was
       cut off on real mumbling: «М-да…» was taken for echo although the speaker had said nothing, «А о у» for an
-      empty transcript. Rules moved to `transcript.py`, `tests/test_transcript.py`. Confirm by voice
+      empty transcript. Rules moved to `transcript.py`, `tests/test_transcript.py`.
+      Confirmed by voice («А о у» → «Не поняла»); a lone «да» should now get just «Слушаю»
 - [~] False wakes end sooner: 3.5 s with no speech (was 5), 3 s of silence after unrecognised speech, and a
       stranger voice may be dismissed by the model at once. Confirm by voice
 - [~] TV not paused on 2026-12-21 17:28 and 19:05 UTC: the androidtv (ADB) entity was unavailable for 18 h (77 min of
