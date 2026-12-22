@@ -113,7 +113,8 @@ Goal: «солнце моё» → live full-duplex conversation through the ко
       not a response/tool in flight, not playback). Custom wake chime siri-start.mp3 (fw v20)
 - [ ] Residual: rare device reboot at session end (lwIP select assert; heap corruption at next
       allocate_buffers_) — 2 in ~40 sessions, both after idle-timeout ends — lwIP select/semaphore assert in tcp_input (not in
-      our code; device recovers in ~10 s and the bridge reconnects). Investigate if it becomes frequent
+      our code; device recovers in ~10 s and the bridge reconnects). Investigate if it becomes frequent.
+      Probably the same pthread_join() bug as in the STOP crash below, fixed 2026-12-22: watch whether it comes back
 - [x] Far-field hearing (2026-10-03 evening): the bridge's recording was clean but OpenAI heard
       «Выключи свет на кухне» as «Это не всегда» → replaying the recording into a Realtime session
       (`hwtest/rt_replay.py`) showed `noise_reduction: far_field` cutting the turn after 1 s and
@@ -173,12 +174,14 @@ Goal: «солнце моё» → live full-duplex conversation through the ко
       be stopped by «стоп» (2026-12-22): the firmware switched both on only from the events of a bridge session. Now every HTTP
       announcement does it (`media_player.on_announcement`); «стоп» leaves `[message]: Stopped by voice` in HA's log.
       Hermes' own voice is not taken for «стоп» (at most 0.004 on four recorded messages, the cutoff is 0.07).
-      56 messages in 10 days: median 7 s, the longest 72 s. Confirm by voice
-- [~] Cause of the device crash on a media_player STOP found: ESP-IDF's pthread_join() takes any task notification for the
+      56 messages in 10 days: median 7 s, the longest 72 s. Flashed 2026-12-22, confirm by voice
+- [x] Cause of the device crash on a media_player STOP found: ESP-IDF's pthread_join() takes any task notification for the
       end of the thread, and ESPHome wakes its main loop with the same one on every API packet, so the reader was deleted in
       the middle of select() (esphome#20125). A long message is still downloading while it plays, so «стоп», the centre
       button or the next message would hit it. The fix of ESPHome 2026.10 (#20326) is backported in
-      `sun-wakeword/firmware/patches/`, applied by `make build`. Confirm on the device
+      `sun-wakeword/firmware/patches/`, applied by `make build`. Flashed 2026-12-22 and tested with silent streams stopped while
+      still downloading, API packets arriving meanwhile: the old firmware crashed on the first stop, the new one took 31
+      in 50 s
 - [x] Would «стоп» be heard better with less XMOS processing (AEC only, without noise suppression)? No: the same «стоп» mixed
       into the echo left by each stage is caught 84 % (NS), 75 % (AEC), 84 % (IC) of the time at cutoff 0.1, and NS is the
       best for a quiet one. Without AEC nothing is heard. The stages stay as they were; the switch stays for tests
