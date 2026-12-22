@@ -143,6 +143,7 @@ Goal: «солнце моё» → live full-duplex conversation through the ко
       them with the TV on, cause unknown). HA automations (on the Pi, not in this repo): blind pause through
       the TV remote when ADB is down, flag set before the pause, session end cancels a pending ADB check,
       and `androidtv_adb_reconnect` reloads the integration
+- [x] Bridge code reloads without an HA restart: `make ha-deploy ha-reload`
 - [ ] Tune first-response latency (semantic VAD eagerness), persona, wolt as a tool
 - [ ] Fallback to HA when rtbridge is down (patched fw keeps no fallback pointer — HA gets the
       device back only on its next reconnect)

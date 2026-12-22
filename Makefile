@@ -25,7 +25,7 @@ RPI_BUILD   := $(RPI_DIR)/.esphome/build/home-assistant-voice/.pioenvs/home-assi
 DOCKER      := sudo docker run --rm --network host -v $(RPI_DIR):/config -v $(RPI_DIR)/.esphome:/cache $(ESPHOME_IMG)
 OUT         := $(FW_DIR)/v$(V)
 
-.PHONY: help sync build upload flash artifacts flash-usb logs test clean-build bridge-deploy bridge-install bridge-restart bridge-stop bridge-logs bridge-loopback ha-deploy ha-restart ha-logs
+.PHONY: help sync build upload flash artifacts flash-usb logs test clean-build bridge-deploy bridge-install bridge-restart bridge-stop bridge-logs bridge-loopback ha-deploy ha-reload ha-restart ha-logs
 
 help:
 	@sed -n '2,12p' $(MAKEFILE_LIST)
@@ -114,6 +114,10 @@ ha-deploy:
 	rsync -a --delete --exclude __pycache__ custom_components/rtbridge/ $(RPI):/tmp/rtbridge_cc/
 	ssh $(RPI) 'sudo mkdir -p $(HA_CONFIG)/custom_components && sudo rsync -a --delete /tmp/rtbridge_cc/ $(HA_CONFIG)/custom_components/rtbridge/ \
 	  && sudo docker exec -w /config -e PYTHONPATH=/config $(HA_CONTAINER) python3 -c "import custom_components.rtbridge, custom_components.rtbridge.config_flow, custom_components.rtbridge.bridge; print(\"rtbridge imports OK inside HA\")"'
+
+## ha-reload: make the bridge pick up deployed code without restarting HA (waits for the conversation to end)
+ha-reload:
+	ssh $(RPI) 'sudo touch $(HA_CONFIG)/rtbridge.reload'
 
 ## ha-restart: restart the Home Assistant container (ask the owner first — it is live home infrastructure)
 ha-restart:

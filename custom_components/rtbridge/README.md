@@ -36,6 +36,10 @@ Needs firmware with the patched `voice_assistant` + `api` + WAV codec (`make fla
 | Microphone gain | 16 | the AEC channel without AGC is quiet (used only while the device plays) |
 | AGC | on | gentle (≤x3) on the XMOS ASR channel; never lifts the noise floor above −22 dBFS |
 
+Updating: `make ha-deploy`, then `make ha-reload` — the bridge re-imports its code within ~5 s, HA keeps
+running. A full HA restart is needed only for `__init__.py`, `config_flow.py`, `manifest.json` or the HTTP
+view. Code that does not import is ignored (the previous version keeps running, see the HA log).
+
 Session start: the first 1.3 s of the mic feed are held back; the wake chime is located in them
 with a spectral template (`chime.py` + `wake_chime.wav`, must match the chime the firmware plays)
 and everything up to its end is zeroed, then the feed is sent. The bridge never sends a media_player STOP (it crashed the
