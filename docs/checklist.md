@@ -125,6 +125,26 @@ Goal: «солнце моё» → live full-duplex conversation through the ко
       being rewritten to «дворик освещение»), device_control refuses generic names («Свет» is the
       toilet switch), STOP is sent ≥0.5 s after the stream is closed (device WDT crash in lwIP when
       STOP tore the socket down under its own read), announcement that never starts → player idle.
+- [~] Hermes hand-off lost tasks silently (2026-12-19..21, HA could not resolve the Hermes host): `hermes.py`
+      now waits for the webhook's HTTP status, retries only when the message certainly did not get
+      through, and the speaker says when it failed. Tests: `tests/test_hermes.py`. Success path confirmed
+      by voice 2026-12-22, failure phrase not yet.
+      Open: why DNS was broken in the HA container after the Pi reboot
+- [x] `wake_chime.wav` (chime template) added to git: `make ha-deploy` (`rsync --delete`) would have removed it
+- [x] Wake chime leaked into the mic feed in every session (30 of 30 recordings): the match lands 0.05-0.25 s
+      late. Now everything up to the chime end is muted, plus 0.1 s of ringing unless the user is already
+      talking (`chime.cut_end`, `tests/test_chime.py`)
+- [~] «М?» replaced with «Не поняла»; small talk gets a short normal reply (confirmed by voice). «Не поняла» was
+      cut off on real mumbling: «М-да…» was taken for echo although the speaker had said nothing, «А о у» for an
+      empty transcript. Rules moved to `transcript.py`, `tests/test_transcript.py`.
+      Confirmed by voice («А о у» → «Не поняла»); a lone «да» should now get just «Слушаю»
+- [~] False wakes end sooner: 3.5 s with no speech (was 5), 3 s of silence after unrecognised speech, and a
+      stranger voice may be dismissed by the model at once. Confirm by voice
+- [~] TV not paused on 2026-12-21 17:28 and 19:05 UTC: the androidtv (ADB) entity was unavailable for 18 h (77 min of
+      them with the TV on, cause unknown). HA automations (on the Pi, not in this repo): blind pause through
+      the TV remote when ADB is down, flag set before the pause, session end cancels a pending ADB check,
+      and `androidtv_adb_reconnect` reloads the integration
+- [x] Bridge code reloads without an HA restart: `make ha-deploy ha-reload`
 - [ ] Tune first-response latency (semantic VAD eagerness), persona, wolt as a tool
 - [ ] Fallback to HA when rtbridge is down (patched fw keeps no fallback pointer — HA gets the
       device back only on its next reconnect)

@@ -36,6 +36,19 @@ Needs firmware with the patched `voice_assistant` + `api` + WAV codec (`make fla
 | Microphone gain | 16 | the AEC channel without AGC is quiet (used only while the device plays) |
 | AGC | on | gentle (≤x3) on the XMOS ASR channel; never lifts the noise floor above −22 dBFS |
 
+Updating: `make ha-deploy`, then `make ha-reload` — the bridge re-imports its code within ~5 s, HA keeps
+running. A full HA restart is needed only for `__init__.py`, `config_flow.py`, `manifest.json` or the HTTP
+view. Code that does not import is ignored (the previous version keeps running, see the HA log).
+
+Session start: the first 1.3 s of the mic feed are held back; the wake chime is located in them
+with a spectral template (`chime.py` + `wake_chime.wav`, must match the chime the firmware plays)
+and everything up to its end is zeroed, then the feed is sent. The bridge never sends a media_player STOP (it crashed the
+device); closing the paced HTTP stream ends playback within about a second.
+
+Guards around tool calls: an action tool waits up to 1.5 s for the user's transcript and refuses
+if it carries no action verb; on/off polarity follows the transcript when the model heard the
+opposite; `device_control` refuses generic names («свет»); `end_conversation` needs a real farewell.
+
 Audio notes: OpenAI's server-side `noise_reduction` is deliberately **off** — its `far_field` filter
 garbled clean XMOS audio (turns cut after 1 s, wrong words) and `near_field` heard nothing; the XMOS
 already does AEC/NS. The server VAD runs at threshold 0.5; a command is understood down to about
