@@ -882,7 +882,6 @@ class Session:
                 self.held_reply = []             # nobody has heard any of it
             elif self.stream:
                 self.stream.close(discard=True)
-                self.stream.discard = True       # complete but still being paced out: stop that too
 
         def on_agent(t: str):
             log.info("AGENT: %s", t); agent_text["cur"] = ""

@@ -37,15 +37,15 @@ class Stream:
             self.q.put_nowait(pcm)
 
     def close(self, discard: bool = False):
+        """The end of the reply. `discard`: also drop what has not been sent yet, even if the reply was closed
+        before: it is generated faster than it is spoken, so a long one is complete seconds before its end."""
+        if discard and not self.discard:
+            self.discard = True
+            while not self.q.empty():
+                self.q.get_nowait()
+            self.closed = False                  # the end marker went with the rest
         if not self.closed:
             self.closed = True
-            if discard:
-                self.discard = True
-                while not self.q.empty():
-                    try:
-                        self.q.get_nowait()
-                    except asyncio.QueueEmpty:
-                        break
             self.q.put_nowait(None)
 
 
