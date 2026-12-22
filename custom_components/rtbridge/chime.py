@@ -75,3 +75,18 @@ class ChimeFinder:
         if best_i is None or best < min_score:
             return None
         return best_i * HOP / RATE, best
+
+
+TAIL_S = 0.10            # the chime's ringing after the matched part, about -25 dBFS
+SPEECH_DBFS = -18.0      # louder than any ringing seen (-21): the user is already talking
+
+
+def cut_end(pcm: np.ndarray, end: int) -> int:
+    """Where to stop muting: `end`, plus the ringing — unless the user starts talking right after the
+    chime. Then nothing extra is cut, or a quick «Включи…» loses its first sound (→ «Ключи»)."""
+    after = pcm[end:end + int((TAIL_S + 0.06) * RATE)].astype(np.float32)
+    n = RATE // 50
+    limit = 32768 * 10 ** (SPEECH_DBFS / 20)
+    if any(np.sqrt((after[i:i + n] ** 2).mean()) > limit for i in range(0, len(after) - n + 1, n)):
+        return end
+    return end + int(TAIL_S * RATE)

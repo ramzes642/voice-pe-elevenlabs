@@ -20,7 +20,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.network import get_url
 from homeassistant.helpers.service import async_get_all_descriptions
 
-from .chime import ChimeFinder
+from .chime import ChimeFinder, cut_end
 from .const import (DEFAULT_COMMAND_AGENT, DEFAULT_IDLE_TIMEOUT, DEFAULT_INSTRUCTIONS, DEFAULT_LANGUAGE, DEFAULT_PERSONA, TOOL_RULES,
                     OPT_END_AFTER_ACTION, DEFAULT_END_AFTER_ACTION, OPT_AGC, DEFAULT_AGC, OPT_RECORD, DEFAULT_RECORD, OPT_AGC_LEVEL, DEFAULT_AGC_LEVEL, OPT_NS_LEVEL, DEFAULT_NS_LEVEL,
                     DEFAULT_MAX_SESSION, DEFAULT_MIC_GAIN, DEFAULT_MODEL, DEFAULT_VAD_EAGERNESS, DEFAULT_VOICE,
@@ -318,8 +318,7 @@ def resample_16k_to_24k(pcm: bytes, state: dict) -> bytes:
 
 WAKE_MUTE = 0.0   # fixed mute after session start (the chime is found and cut by ChimeFinder instead)
 HOLD_S = 1.3      # s of feed held back at session start so the chime can be located before anything is sent
-# Only the loud part of the 0.31 s chime is cut: after 0.24 s it is already 20 dB down and the XMOS AEC
-# removes the rest. Cutting the whole chime + 60 ms ate the first sound of a quick «Включи…» (→ «Ключи»).
+# Cut up to 0.24 s after the matched start, plus the ringing if the user is not talking yet (cut_end). Cutting the whole chime + 60 ms ate the first sound of a quick «Включи…» (→ «Ключи»).
 CHIME_MUTE_S = 0.24
 SPEAKER_ID_URL = "http://127.0.0.1:10410"   # speaker-id container on the Pi (sherpa-onnx CAM++), see speaker_id/
 SPK_VOICED_S = 2.0    # s of voiced user audio sent for identification (2 s gave 0.62-0.72 for Roman, TV ≤ 0.45)
@@ -406,16 +405,18 @@ class Session:
             found = self.b.chime.find(pcm) if self.b.chime else None
             if found:
                 start, score = found
-                s0 = max(0, int(start * MIC_RATE))
-                s1 = int((start + min(CHIME_MUTE_S, self.b.chime.length)) * MIC_RATE)
-                pcm[s0:s1] = 0
+                # Muted from the very beginning of the feed: the match lands 0.05-0.25 s after the real
+                # start of the chime, and its loud head went through in every session (it also drove
+                # the AGC down for the first words). Before the chime there is only the wake word.
+                s1 = cut_end(pcm, int((start + min(CHIME_MUTE_S, self.b.chime.length)) * MIC_RATE))
+                pcm[:s1] = 0
                 fade = int(CHIME_FADE_S * MIC_RATE)
                 if 0 < s1 < len(pcm):
                     seg = pcm[s1:s1 + fade].astype(np.float32)
                     pcm[s1:s1 + len(seg)] = (seg * np.linspace(0.0, 1.0, len(seg))).astype(np.int16)
                 if s1 > len(pcm):
                     self.mute_until = time.monotonic() + (s1 - len(pcm)) / MIC_RATE
-                log.info("wake chime found at %.2f s of the feed (score %.2f) — muted %.2f-%.2f s", start, score, s0 / MIC_RATE, s1 / MIC_RATE)
+                log.info("wake chime found at %.2f s of the feed (score %.2f) — muted up to %.2f s", start, score, s1 / MIC_RATE)
             else:
                 log.info("wake chime not found in the first %.1f s of the feed", held)
             raw = pcm.tobytes()
@@ -481,6 +482,8 @@ class Session:
         if len(x) == 0:
             return data
         peak = float(np.abs(x).max())
+        if peak == 0:
+            return data                       # muted chime: digital silence says nothing about the room
         if peak < self.noise_floor:
             self.noise_floor = max(peak, 1.0)                   # fast down …
         else:

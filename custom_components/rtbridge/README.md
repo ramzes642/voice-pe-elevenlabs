@@ -38,7 +38,7 @@ Needs firmware with the patched `voice_assistant` + `api` + WAV codec (`make fla
 
 Session start: the first 1.3 s of the mic feed are held back; the wake chime is located in them
 with a spectral template (`chime.py` + `wake_chime.wav`, must match the chime the firmware plays)
-and zeroed, then everything is sent. The bridge never sends a media_player STOP (it crashed the
+and everything up to its end is zeroed, then the feed is sent. The bridge never sends a media_player STOP (it crashed the
 device); closing the paced HTTP stream ends playback within about a second.
 
 Guards around tool calls: an action tool waits up to 1.5 s for the user's transcript and refuses
