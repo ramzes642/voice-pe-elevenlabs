@@ -23,6 +23,7 @@
 #endif
 #include "esphome/components/socket/socket.h"
 
+#include <atomic>
 #include <span>
 #include <vector>
 
@@ -125,6 +126,11 @@ class VoiceAssistant : public Component {
 
   void set_microphone_source(microphone::MicrophoneSource *mic_source) { this->mic_source_ = mic_source; }
   void set_microphone_source2(microphone::MicrophoneSource *mic_source2) { this->mic_source2_ = mic_source2; }
+  // rtbridge patch: wake capture. A PSRAM ring always holds the last WAKE_CAPTURE_MS of exactly what
+  // the wake word model hears. capture_wake() (call it on detection, before the chime) freezes it;
+  // the frozen audio is sent to the rtbridge client next to the live stream, then recording resumes.
+  void set_wake_capture_source(microphone::MicrophoneSource *source) { this->wake_source_ = source; }
+  void capture_wake();
 #ifdef USE_MICRO_WAKE_WORD
   void set_micro_wake_word(micro_wake_word::MicroWakeWord *mww) { this->micro_wake_word_ = mww; }
 #endif
@@ -245,6 +251,9 @@ class VoiceAssistant : public Component {
   void set_state_(State state, State desired_state);
   void signal_stop_();
   void start_playback_timeout_();
+  void setup_wake_capture_();
+  void send_wake_chunk_();
+  void release_wake_();
 
   std::unique_ptr<socket::Socket> socket_ = nullptr;
   struct sockaddr_storage dest_addr_;
@@ -285,6 +294,14 @@ class VoiceAssistant : public Component {
 
   microphone::MicrophoneSource *mic_source_{nullptr};
   microphone::MicrophoneSource *mic_source2_{nullptr};
+
+  microphone::MicrophoneSource *wake_source_{nullptr};
+  uint8_t *wake_buffer_{nullptr};
+  size_t wake_pos_{0};                    // next byte to write (microphone task only, until frozen)
+  bool wake_full_{false};                 // the ring has wrapped at least once
+  std::atomic<bool> wake_frozen_{false};  // true: the microphone task leaves the ring alone
+  uint32_t wake_frozen_at_{0};
+  uint16_t wake_sent_{0};                 // chunks already sent
 #ifdef USE_SPEAKER
   void write_speaker_();
   speaker::Speaker *speaker_{nullptr};

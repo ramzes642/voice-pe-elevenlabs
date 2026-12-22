@@ -145,6 +145,11 @@ Goal: «солнце моё» → live full-duplex conversation through the ко
       the TV remote when ADB is down, flag set before the pause, session end cancels a pending ADB check,
       and `androidtv_adb_reconnect` reloads the integration
 - [x] Bridge code reloads without an HA restart: `make ha-deploy ha-reload`
+- [~] Record what made the wake word fire, to retrain the model on false wakes: firmware keeps the last 2.56 s
+      and sends it to the bridge → `wake_clips/` on the Pi → `sun-wakeword/scripts/wake_clips.py`
+      (pull / review / score) → `prepare_wake_clips.py` (sun-wakeword/README.md 5.1). Firmware compiles, bridge and
+      training chain tested with synthetic data; not flashed yet. Then: collect 30-50 false wakes, retrain
+- [x] Firmware YAML in git was older than the one on the device (mic start 800 ms after the chime, live: 100 ms)
 - [ ] Tune first-response latency (semantic VAD eagerness), persona, wolt as a tool
 - [ ] Fallback to HA when rtbridge is down (patched fw keeps no fallback pointer — HA gets the
       device back only on its next reconnect)

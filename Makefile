@@ -36,7 +36,7 @@ sync:
 	ssh $(RPI) 'sudo mkdir -p $(RPI_DIR)/wake_words/sun && sudo cp /tmp/$(FW_YAML) $(RPI_DIR)/ \
 	  && cd /tmp && sudo cp $(MODEL_FILES) $(RPI_DIR)/wake_words/sun/ \
 	  && md5sum $(RPI_DIR)/$(FW_YAML) $(RPI_DIR)/wake_words/sun/sun.tflite'
-	@md5 -q $(FW_DIR)/$(FW_YAML) $(FW_DIR)/sun.tflite | sed 's/^/local  /'
+	@(md5sum $(FW_DIR)/$(FW_YAML) $(FW_DIR)/sun.tflite 2>/dev/null || md5 -r $(FW_DIR)/$(FW_YAML) $(FW_DIR)/sun.tflite) | sed 's/^/local  /'
 	rsync -a --delete $(FW_DIR)/components/ $(RPI):/tmp/fw_components/
 	ssh $(RPI) 'sudo rsync -a --delete /tmp/fw_components/ $(RPI_DIR)/components/'
 	rsync -a $(FW_DIR)/sounds/ $(RPI):/tmp/fw_sounds/

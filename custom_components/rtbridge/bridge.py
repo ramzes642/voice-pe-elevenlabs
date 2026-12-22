@@ -33,6 +33,7 @@ from .hermes import (DELIVERED, FAILED, REPORT_BUDGET, REPORT_DELAYS, VOICE_BUDG
 from .http import Stream, new_stream
 from .openai_rt import RealtimeSession
 from .transcript import ECHO, EMPTY, FRAGMENT, classify, word_count
+from .wake_clip import WakeClip, guess, save as save_wake_clip
 
 log = logging.getLogger(__name__)
 MIC_RATE, OAI_RATE = 16000, 24000
@@ -343,6 +344,8 @@ class Session:
     def __init__(self, bridge: "RtBridge", conversation_id: str, wake_word: str | None):
         self.b = bridge
         self.id = conversation_id or f"s{int(time.time())}"
+        self.wake_word = wake_word
+        self.wake_clip = WakeClip()       # what the wake word model heard, for retraining on false wakes
         self.t0 = time.monotonic()
         self.ready_at = float("inf")      # when the OpenAI session became ready
         self.ending = False
@@ -399,6 +402,8 @@ class Session:
         """Session start: hold the first HOLD_S of the feed, find the wake chime in it (its offset
         varies with the ring-buffer pre-roll, 0.5-0.9 s), zero it, then push the held audio through
         the normal path. A fixed mute either let the chime through or ate the user's first word."""
+        if self.wake_clip.add(data, data2):
+            return
         if self.hold is not None:
             self.mic_chunks += 1
             if data:
@@ -697,6 +702,7 @@ class Session:
                 with open(path[:-4] + ".json", "w") as f:
                     json.dump(meta, f, ensure_ascii=False)
             await self.b.hass.async_add_executor_job(_write_spk)
+        await self._save_wake_clip(reason)
         await self._spk_learn(reason)
         if self.history:
             self.b.last_context = (time.monotonic(), self.history[-8:])
@@ -708,6 +714,23 @@ class Session:
         for t in self._tasks:
             if t is not asyncio.current_task():
                 t.cancel()
+
+    async def _save_wake_clip(self, reason: str):
+        if not self.b.record or not self.wake_clip.count:
+            return                          # recording is off, or stock firmware / a button press
+        pcm = self.wake_clip.pcm
+        if pcm is None:
+            log.info("wake clip incomplete, not saved")
+            return
+        meta = {"session": self.id, "wake_word": self.wake_word or "", "reason": reason,
+                "guess": guess(self.did_action, self._maybe_false_wake(), reason),
+                "speaker": self.speaker, "user": self.user_text[-6:]}
+        try:
+            path = await self.b.hass.async_add_executor_job(
+                save_wake_clip, self.b.hass.config.path("wake_clips"), time.strftime("%Y%m%d_%H%M%S"), pcm, meta)
+            log.info("wake clip saved: %s (%s)", path, meta["guess"])
+        except OSError as e:
+            log.warning("wake clip not saved: %s", e)
 
     def _maybe_false_wake(self) -> bool:
         """Something was heard, but nothing was done and the voice is not one of ours: TV or room noise.

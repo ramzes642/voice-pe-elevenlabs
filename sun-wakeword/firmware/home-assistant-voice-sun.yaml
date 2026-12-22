@@ -1754,6 +1754,8 @@ micro_wake_word:
                                 id: external_media_player
                           # Start the voice assistant and play the wake sound, if enabled
                           else:
+                            # Before the chime: freeze the audio that triggered the detection
+                            - lambda: id(va).capture_wake();
                             - if:
                                 condition:
                                   switch.is_on: wake_sound
@@ -1762,9 +1764,10 @@ micro_wake_word:
                                       id: play_sound
                                       priority: true
                                       sound_file: "wake_word_triggered_sound"
-                                  # rtbridge: the mic stream starts with ~0.5 s of ring-buffer pre-roll; wait until the chime
-                                  # (0.31 s) has left the pre-roll before starting. Words said meanwhile still arrive via the pre-roll.
-                                  - delay: 800ms
+                                  # rtbridge: the mic stream starts with ~0.5 s of ring-buffer pre-roll. Start almost at once so
+                                  # words said right after the chime are in the pre-roll (an 800 ms wait lost «Включи свет» of
+                                  # «Включи свет на кухне»); the bridge mutes the chime's 0.31 s in the feed itself.
+                                  - delay: 100ms
                             - voice_assistant.start:
                                 wake_word: !lambda return wake_word;
 
@@ -1815,6 +1818,12 @@ voice_assistant:
       channels: 0
     - microphone: i2s_mics
       channels: 1
+  # rtbridge: what the wake word model hears (must match micro_wake_word.microphone above). The last 2.56 s
+  # before a detection go to the bridge, which saves them for retraining the model on false wakes.
+  wake_capture_microphone:
+    microphone: i2s_mics
+    channels: 1
+    gain_factor: 4
   media_player: external_media_player
   micro_wake_word: mww
   use_wake_word: false

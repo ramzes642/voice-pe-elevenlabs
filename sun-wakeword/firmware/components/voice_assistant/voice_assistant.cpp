@@ -7,6 +7,7 @@
 #include "esphome/components/socket/socket.h"
 #include "esphome/core/log.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstdio>
 
@@ -25,6 +26,12 @@ static const size_t RING_BUFFER_SIZE = RING_BUFFER_SAMPLES * sizeof(int16_t);
 static const size_t SEND_BUFFER_SAMPLES = 32 * SAMPLE_RATE_HZ / 1000;  // 32ms * 16kHz / 1000ms
 static const size_t SEND_BUFFER_SIZE = SEND_BUFFER_SAMPLES * sizeof(int16_t);
 static const size_t RECEIVE_SIZE = 1024;
+
+// rtbridge patch: wake capture (see voice_assistant.h). 80 chunks of 32 ms = 2.56 s = 80 KiB of PSRAM.
+static const uint16_t WAKE_CAPTURE_CHUNKS = 80;
+static const size_t WAKE_CAPTURE_SIZE = WAKE_CAPTURE_CHUNKS * SEND_BUFFER_SIZE;
+static const uint32_t WAKE_CAPTURE_TIMEOUT_MS = 10000;  // not delivered by then: drop it, keep recording
+static const char *const WAKE_CAPTURE_CLIENT_PREFIX = "rtbridge";
 static const size_t SPEAKER_BUFFER_SIZE = 16 * RECEIVE_SIZE;
 
 VoiceAssistant::VoiceAssistant() { global_voice_assistant = this; }
@@ -47,6 +54,8 @@ void VoiceAssistant::setup() {
     });
   }
 
+  this->setup_wake_capture_();
+
 #ifdef USE_MEDIA_PLAYER
   if (this->media_player_ != nullptr) {
     this->media_player_->add_on_state_callback([this](media_player::MediaPlayerState state) {
@@ -67,6 +76,82 @@ void VoiceAssistant::setup() {
     });
   }
 #endif
+}
+
+void VoiceAssistant::setup_wake_capture_() {
+  if (this->wake_source_ == nullptr)
+    return;
+  RAMAllocator<uint8_t> allocator(RAMAllocator<uint8_t>::ALLOC_EXTERNAL);  // never take internal RAM for this
+  // one extra chunk at the end: scratch space for send_wake_chunk_()
+  this->wake_buffer_ = allocator.allocate(WAKE_CAPTURE_SIZE + SEND_BUFFER_SIZE);
+  if (this->wake_buffer_ == nullptr) {
+    ESP_LOGW(TAG, "No PSRAM for the wake capture, it is disabled");
+    return;
+  }
+  this->wake_source_->add_data_callback([this](const std::vector<uint8_t> &data) {
+    // Microphone task. Everything here is written only while the ring is not frozen.
+    if (this->wake_frozen_.load(std::memory_order_acquire))
+      return;
+    size_t len = data.size();
+    const uint8_t *src = data.data();
+    if (len > WAKE_CAPTURE_SIZE) {
+      src += len - WAKE_CAPTURE_SIZE;
+      len = WAKE_CAPTURE_SIZE;
+    }
+    const size_t first = std::min(len, WAKE_CAPTURE_SIZE - this->wake_pos_);
+    memcpy(this->wake_buffer_ + this->wake_pos_, src, first);
+    memcpy(this->wake_buffer_, src + first, len - first);
+    if (this->wake_pos_ + len >= WAKE_CAPTURE_SIZE)
+      this->wake_full_ = true;
+    this->wake_pos_ = (this->wake_pos_ + len) % WAKE_CAPTURE_SIZE;
+  });
+}
+
+void VoiceAssistant::capture_wake() {
+  if (this->wake_buffer_ == nullptr || this->wake_frozen_.load())
+    return;
+  this->wake_sent_ = 0;
+  this->wake_frozen_at_ = millis();
+  this->wake_frozen_.store(true, std::memory_order_release);
+}
+
+void VoiceAssistant::release_wake_() {
+  this->wake_pos_ = 0;
+  this->wake_full_ = false;
+  this->wake_frozen_.store(false, std::memory_order_release);
+}
+
+void VoiceAssistant::send_wake_chunk_() {
+  // One chunk per loop, after the live audio, so that the user's command is never delayed.
+  // By now the ring has been frozen for hundreds of ms: a write that was in progress is long over.
+  if (!this->wake_frozen_.load(std::memory_order_acquire) || millis() - this->wake_frozen_at_ < 200)
+    return;
+  if (!this->wake_full_ || strncmp(this->api_client_->get_name(), WAKE_CAPTURE_CLIENT_PREFIX,
+                                   strlen(WAKE_CAPTURE_CLIENT_PREFIX)) != 0) {
+    this->release_wake_();  // only just booted, or a client that does not know this message
+    return;
+  }
+  // "WAKE", chunk index, chunk count (little endian). Live chunks are always SEND_BUFFER_SIZE long.
+  uint8_t header[8] = {'W', 'A', 'K', 'E'};
+  header[4] = this->wake_sent_ & 0xFF;
+  header[5] = this->wake_sent_ >> 8;
+  header[6] = WAKE_CAPTURE_CHUNKS & 0xFF;
+  header[7] = WAKE_CAPTURE_CHUNKS >> 8;
+  uint8_t *chunk = this->wake_buffer_ + WAKE_CAPTURE_SIZE;
+  const size_t start = (this->wake_pos_ + this->wake_sent_ * SEND_BUFFER_SIZE) % WAKE_CAPTURE_SIZE;
+  const size_t first = std::min(SEND_BUFFER_SIZE, WAKE_CAPTURE_SIZE - start);
+  memcpy(chunk, this->wake_buffer_ + start, first);
+  memcpy(chunk + first, this->wake_buffer_, SEND_BUFFER_SIZE - first);
+
+  api::VoiceAssistantAudio msg;
+  msg.data = header;
+  msg.data_len = sizeof(header);
+  msg.data2 = chunk;
+  msg.data2_len = SEND_BUFFER_SIZE;
+  if (!this->api_client_->send_message(msg))
+    return;  // socket busy: retry this chunk in the next loop
+  if (++this->wake_sent_ >= WAKE_CAPTURE_CHUNKS)
+    this->release_wake_();
 }
 
 float VoiceAssistant::get_setup_priority() const { return setup_priority::AFTER_CONNECTION; }
@@ -228,6 +313,11 @@ void VoiceAssistant::reset_conversation_id() {
 }
 
 void VoiceAssistant::loop() {
+  if (this->wake_frozen_.load(std::memory_order_relaxed) &&
+      millis() - this->wake_frozen_at_ > WAKE_CAPTURE_TIMEOUT_MS) {
+    ESP_LOGD(TAG, "Wake capture not delivered, dropped");
+    this->release_wake_();
+  }
   if (this->api_client_ == nullptr && this->state_ != State::IDLE && this->state_ != State::STOP_MICROPHONE &&
       this->state_ != State::STOPPING_MICROPHONE) {
     if (this->mic_source_->is_running() || (this->mic_source2_ && this->mic_source2_->is_running()) ||
@@ -350,6 +440,7 @@ void VoiceAssistant::loop() {
             is_available2 = false;
           }
         }
+        this->send_wake_chunk_();
       } else {
         // UDP (will eventually be deprecated)
         // Only the primary microphone channel is used

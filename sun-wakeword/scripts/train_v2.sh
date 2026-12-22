@@ -23,9 +23,17 @@ if [[ "${TRAIN_MODE}" == "fresh" ]]; then
   NEW_DIR="$(pwd)/trained_models/sun_v2_$(date +%Y%m%d_%H%M%S)"
   RUN_CONFIG="$(pwd)/training_parameters_v2.run.yaml"
   python - <<PY
+import os
 import yaml
 cfg = yaml.safe_load(open("${BASE_CONFIG}", "r", encoding="utf-8"))
 cfg["train_dir"] = "${NEW_DIR}"
+# Reviewed wake clips from the speaker (scripts/prepare_wake_clips.py), once there are any
+for name, truth, weight in (("negative_fa", False, 8.0), ("positive_live", True, 2.0)):
+    path = "$(pwd)/precomputed_features/" + name
+    if os.path.isdir(path + "/training"):
+        cfg["features"].append({"features_dir": path, "sampling_weight": weight, "penalty_weight": 1.0,
+                                "truth": truth, "truncation_strategy": "truncate_start", "type": "mmap"})
+        print("Added source:", name)
 with open("${RUN_CONFIG}", "w", encoding="utf-8") as f:
     yaml.safe_dump(cfg, f, sort_keys=False, allow_unicode=True)
 print("Using fresh train_dir:", cfg["train_dir"])

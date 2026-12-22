@@ -278,6 +278,35 @@ rsync -av rpi:/tmp/s/ audio_data/positives_my/
 
 ---
 
+### 5.1. Запись самих срабатываний (для дообучения на ложных)
+
+Рекордер выше пишет то, что сказано **после** срабатывания. Чтобы узнать, **на что** сработала модель,
+прошивка всегда держит в PSRAM последние 2.56 с звука, который слышит модель (канал 1, усиление 4). В
+момент срабатывания, до сигнала, запись замораживается (`capture_wake()` в патче `voice_assistant`) и
+уходит в rtbridge вместе с живым звуком. Мост кладёт её на малину в `/root/ha-config/wake_clips/`:
+`<UTC>.wav` и `<UTC>.json` с догадкой, ложное ли это (по ходу разговора). Хранится 1000 последних,
+выключается той же настройкой, что и запись разговоров.
+
+Обычный цикл, когда накопилось хотя бы 30–50 ложных:
+
+```bash
+python3 scripts/wake_clips.py pull       # забрать с малины в data/wake_clips/raw
+python3 scripts/wake_clips.py review     # http://127.0.0.1:8377 — послушать: да / ложное / непонятно
+source .venv/bin/activate
+python scripts/prepare_wake_clips.py     # → precomputed_features/{negative_fa,positive_live}
+TRAIN_MODE=fresh bash scripts/train_v2.sh   # сам добавит оба источника в конфиг
+python scripts/wake_clips.py score firmware/sun.tflite trained_models/sun_v2_<ts>/tflite_stream_state_internal_quant/stream_state_internal_quant.tflite
+```
+
+- Догадка моста — только подсказка: «солнце моё» и потом тишина выглядят как ложное. В обучение идёт
+  лишь то, что размечено на слух.
+- Пятая часть записей в обучение не попадает никогда. Новую модель ставить, если на отложенных ложных
+  она срабатывает реже, а на настоящих и на диктофонных записях не хуже.
+- Пропуски (сказали, а колонка не сработала) так не поймать: записывается только срабатывание.
+- Это записи из дома, а репозиторий публичный: `data/` в `.gitignore`, не коммитить.
+
+---
+
 ## 6. Сборка и прошивка ESPHome
 
 > **Короткий путь:** из корня репозитория `make flash` (sync → compile на малинке → OTA →
@@ -354,6 +383,8 @@ esptool.py --chip esp32s3 --port /dev/ttyACM0 write_flash 0x0 firmware/v14/firmw
    (перехват подписки голосового ассистента для rtbridge; фикс null-pointer при ответе не-владельцу),
    `make sync` кладёт их в `/opt/components` на малинке.
 5. `media_player.announcement_pipeline.format: NONE` — включает все кодеки (rtbridge стримит WAV).
+6. `voice_assistant.wake_capture_microphone` + `id(va).capture_wake()` в `on_wake_word_detected` — запись
+   момента срабатывания (раздел 5.1). Источник должен совпадать с `micro_wake_word.microphone`.
 
 `sun.json`: `probability_cutoff: 0.65` (перекрывается пресетом из YAML при старте),
 `sliding_window_size: 10`, `tensor_arena_size: 30000`.
