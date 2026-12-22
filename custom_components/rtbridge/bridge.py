@@ -13,6 +13,7 @@ import aiohttp
 import numpy as np
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.components import zeroconf
 from homeassistant.components.homeassistant.exposed_entities import async_should_expose
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
@@ -1513,7 +1514,7 @@ class RtBridge:
     async def start(self):
         self.dev = VoicePE(self.entry.data[CONF_HOST], self.entry.data[CONF_NOISE_PSK],
                            on_start=self._on_start, on_audio=self._on_audio, on_stop=self._on_stop)
-        await self.dev.start()
+        await self.dev.start(await zeroconf.async_get_instance(self.hass))
         log.info("rtbridge started for %s (audio via %s, commands → %s)", self.entry.data[CONF_HOST], self.base_url, self.command_agent)
 
     async def stop(self):

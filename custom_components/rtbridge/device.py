@@ -64,9 +64,11 @@ class VoicePE:
         self.idle_since: float = 0.0
 
     # ---- lifecycle --------------------------------------------------------------------
-    async def start(self):
+    async def start(self, zeroconf_instance):
+        """`zeroconf_instance`: Home Assistant's shared one. Left without it, aioesphomeapi asks for one of its own once
+        the device is away, is given the shared one all the same, and closes it for the whole of HA in stop()."""
         self._reconnect = ReconnectLogic(client=self.client, on_connect=self._on_connect,
-                                         on_disconnect=self._on_disconnect, zeroconf_instance=None,
+                                         on_disconnect=self._on_disconnect, zeroconf_instance=zeroconf_instance,
                                          name="voice-pe", on_connect_error=self._on_connect_error)
         await self._reconnect.start()
 
