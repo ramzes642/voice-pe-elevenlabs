@@ -331,7 +331,10 @@ SPK_PASS2_S, SPK_PASS2_KNOWN, SPK_PASS2_GROW_S = 4.0, 0.50, 0.6
 # and did something real (a tool ran) adds its voiced audio to that person's samples (night voice, distance…).
 SPK_LEARN_MIN, SPK_LEARN_MAX, SPK_LEARN_MARGIN = 0.30, 0.60, 0.20         # int16 RMS above which a 20 ms frame counts as voiced (after the AGC)
 CONTEXT_S = 120.0     # the previous conversation is passed to the next one if it ended less than this ago
-NO_VOICE_S = 5.0      # s after the wake word with no transcribed speech → false wake, end the session
+NO_VOICE_S = 3.5      # s after the wake word with no speech → false wake (real requests start within 2.8 s)
+NO_VOICE_READY_S = 1.5   # … but at least this long after OpenAI connected and got the held audio
+TRANSCRIPT_WAIT_S = 1.5  # speech just stopped: its transcript may still be on the way
+STRANGER_IDLE_S = 3.0    # silence limit when neither the voice nor any action says it is a real request
 CHIME_FADE_S = 0.03   # fade the user's audio back in instead of a hard zero → speech edge
 
 
@@ -340,6 +343,7 @@ class Session:
         self.b = bridge
         self.id = conversation_id or f"s{int(time.time())}"
         self.t0 = time.monotonic()
+        self.ready_at = float("inf")      # when the OpenAI session became ready
         self.ending = False
         self.stream: Stream | None = None
         self.oai: RealtimeSession | None = None
@@ -703,9 +707,14 @@ class Session:
             if t is not asyncio.current_task():
                 t.cancel()
 
+    def _maybe_false_wake(self) -> bool:
+        """Something was heard, but nothing was done and the voice is not one of ours: TV or room noise.
+        (Nothing heard at all is the NO_VOICE_S rule.)"""
+        return bool(self.user_text) and not self.did_action and (self.speaker or {}).get("status") not in ("known", "unsure")
+
     async def _watchdog(self):
         while not self.ending:
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.25)
             if time.monotonic() - self.t0 > self.b.max_session:
                 await self.end("max session length"); return
             if self.oai and self.oai.ready.is_set():
@@ -720,12 +729,15 @@ class Session:
                                                    or time.monotonic() - self.oai.speech_started_at < self.b.max_turn + 1.0)
                 busy = speaking or self.oai.response_active or self.oai.tool_busy or self.b.dev.playing
                 quiet_since = max(self.oai.last_activity, self.b.dev.idle_since)
-                if not busy and time.monotonic() - quiet_since > self.b.idle_timeout:
+                limit = min(self.b.idle_timeout, STRANGER_IDLE_S) if self._maybe_false_wake() else self.b.idle_timeout
+                if not busy and time.monotonic() - quiet_since > limit:
                     await self.end("idle"); return
                 # False wake (often the TV's own voice): nobody has said a word NO_VOICE_S after the wake.
                 # End early so the paused TV / music resumes quickly; VAD blips on noise must not hold it.
                 if (not self.user_text and not self.oai.in_speech and not self.oai.response_active
-                        and not self.oai.tool_busy and time.monotonic() - self.t0 > NO_VOICE_S):
+                        and not self.oai.tool_busy and time.monotonic() - self.t0 > NO_VOICE_S
+                        and time.monotonic() - self.ready_at > NO_VOICE_READY_S
+                        and time.monotonic() - (self.oai.speech_stopped_at or 0.0) > TRANSCRIPT_WAIT_S):
                     await self.end("no voice"); return
                 if self.oai.closed.is_set():
                     await self.end("openai connection closed"); return
@@ -832,6 +844,7 @@ class Session:
             t = time.monotonic()
             await self.oai.connect()
             await asyncio.wait_for(self.oai.ready.wait(), 15)
+            self.ready_at = time.monotonic()
             log.info("openai session ready in %.2fs", time.monotonic() - t)
         except Exception as e:
             log.error("openai connect failed: %s", e)
@@ -864,6 +877,12 @@ class Session:
             self.history.append(f"Ты вызвала {name}({json.dumps(args, ensure_ascii=False)})")
         if name == "end_conversation":
             quote = (args.get("quote") or "").strip()
+            if (self.speaker or {}).get("status") == "stranger" and not self.did_action:
+                # The model was told to leave when the TV talks. The farewell guard below protects a
+                # real user; here it only kept false wakes (and the paused TV) going for 5 s more.
+                log.info("agent ends a false wake: %r", quote)
+                asyncio.get_running_loop().create_task(self._end_after_playback())
+                return {"ok": True, "_no_response": True}
             # The transcript of the farewell usually lands *after* the tool call: give it up to 3 s.
             n = len(self.user_text)
             for _ in range(50):

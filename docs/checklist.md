@@ -135,6 +135,12 @@ Goal: «солнце моё» → live full-duplex conversation through the ко
       late. Now everything up to the chime end is muted, plus 0.1 s of ringing unless the user is already
       talking (`chime.cut_end`, `tests/test_chime.py`)
 - [~] «М?» replaced with «Не поняла»; small talk gets a short normal reply. Check both by voice
+- [~] False wakes end sooner: 3.5 s with no speech (was 5), 3 s of silence after unrecognised speech, and a
+      stranger voice may be dismissed by the model at once. Confirm by voice
+- [~] TV not paused on 2026-12-21 17:28 and 19:05 UTC: the androidtv (ADB) entity was unavailable for 18 h (77 min of
+      them with the TV on, cause unknown). HA automations (on the Pi, not in this repo): blind pause through
+      the TV remote when ADB is down, flag set before the pause, session end cancels a pending ADB check,
+      and `androidtv_adb_reconnect` reloads the integration
 - [ ] Tune first-response latency (semantic VAD eagerness), persona, wolt as a tool
 - [ ] Fallback to HA when rtbridge is down (patched fw keeps no fallback pointer — HA gets the
       device back only on its next reconnect)
