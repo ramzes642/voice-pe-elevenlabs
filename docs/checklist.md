@@ -170,11 +170,15 @@ Goal: «солнце моё» → live full-duplex conversation through the ко
       A lone «стоп» in the transcript ends the session at once (the model's «Пока» took 4.5 s).
       Ruled out: keeping the model on for the whole session (~55 false stops per hour of Russian speech), Vosk small-ru
       on the Pi (grammar mode hears «стоп» everywhere, free mode never).
-- [~] What Home Assistant says through the speaker by itself (Hermes' answers, reminders) left the LED ring dark and could not
+- [x] What Home Assistant says through the speaker by itself (Hermes' answers, reminders) left the LED ring dark and could not
       be stopped by «стоп» (2026-12-22): the firmware switched both on only from the events of a bridge session. Now every HTTP
       announcement does it (`media_player.on_announcement`); «стоп» leaves `[message]: Stopped by voice` in HA's log.
       Hermes' own voice is not taken for «стоп» (at most 0.004 on four recorded messages, the cutoff is 0.07).
-      56 messages in 10 days: median 7 s, the longest 72 s. Flashed 2026-12-22, confirm by voice
+      56 messages in 10 days: median 7 s, the longest 72 s. Confirmed by voice 2026-12-22: a long tale of Hermes stopped 6 s
+      in, while still downloading; silent 0.16 s later, no crash
+- [ ] The first reply after a restart of the device can stop itself (seen once, 2026-12-22 11:53 UTC, «Передала Гермесу!», score
+      0.068 with the cutoff at 0.067): the echo canceller has not adapted yet (docs/hardware.md). 58 equally loud replies in
+      the older recordings gave one stop at most. If it repeats: a higher cutoff for the first seconds of speech after a boot
 - [x] Cause of the device crash on a media_player STOP found: ESP-IDF's pthread_join() takes any task notification for the
       end of the thread, and ESPHome wakes its main loop with the same one on every API packet, so the reader was deleted in
       the middle of select() (esphome#20125). A long message is still downloading while it plays, so «стоп», the centre
