@@ -32,6 +32,7 @@ from .hermes import (DELIVERED, FAILED, REPORT_BUDGET, REPORT_DELAYS, VOICE_BUDG
                      deliver)
 from .http import Stream, new_stream
 from .openai_rt import RealtimeSession
+from .transcript import ECHO, EMPTY, FRAGMENT, classify, word_count
 
 log = logging.getLogger(__name__)
 MIC_RATE, OAI_RATE = 16000, 24000
@@ -358,6 +359,7 @@ class Session:
         self.last_user_text_at = 0.0
         self.last_user_nwords = 0
         self.last_agent_text = ""
+        self.first_audio_at = 0.0         # when the agent was first heard in this session
         self.history: list[str] = []     # «Роман: …» / «Ты: …» / «Ты вызвала …» → context for the next session
         self.spk_buf = bytearray()        # voiced ch0 audio for speaker identification
         self.spk_task: asyncio.Task | None = None
@@ -751,6 +753,7 @@ class Session:
                 if self.pending_end and not self.pending_end_audio_at:
                     self.pending_end_audio_at = time.monotonic()   # the confirmation starts playing
                 self.stream = new_stream(hass, OAI_RATE)
+                self.first_audio_at = self.first_audio_at or time.monotonic()
                 dev.agent_speaking(agent_text["cur"] or "…")
                 dev.play_url(self.b.base_url + STREAM_PATH.format(sid=self.stream.id))
                 self.mute_until = time.monotonic() + self.b.echo_guard
@@ -767,16 +770,11 @@ class Session:
             # ended in an interrupt-WDT crash in lwIP (select waiter signalled on a freed socket).
             dev.user_speaking()
 
-        def _words(x: str) -> set[str]:
-            # stems (first 5 letters): «сделал» echoed back from «сделаю» must still match
-            return {w[:5] for w in re.sub(r"[^\w ]+", " ", x.lower().replace("ё", "е")).split() if len(w) > 1}
-
         def on_user(t: str):
             log.info("USER:  %s", t); self.user_text.append(t)
-            # Echo guard: the device's own last sentence coming back through the mic is transcribed as
-            # the user («Готово.»). If every word is from the agent's last utterance, it is echo.
-            tw = _words(t)
-            if tw and tw <= _words(self.last_agent_text) | {"готов", "ок", "да", "хорош"}:
+            started = (self.oai.speech_started_at if self.oai is not None else None) or time.monotonic()
+            kind = classify(t, self.last_agent_text, 0 < self.first_audio_at < started, dev.recently_playing(1.0))
+            if kind == ECHO:
                 log.info("echo of the agent's own speech ignored: %r", t)
                 self.user_text.pop()
                 if self.oai is not None:
@@ -784,21 +782,18 @@ class Session:
                     if self.stream and not self.stream.closed and self.stream_is_echo_reply:
                         self.stream.close(discard=True)
                 return
-            nwords = len(re.findall(r"[^\W\d_]{2,}", t))
-            # One or two words arriving while the device speaks (or just after) are its own voice
-            # or room noise («Жила была», «Садат маса»), and the model babbles on them.
-            if 0 < nwords <= 2 and self.b.dev.recently_playing(1.0) and self.oai is not None:
+            if kind == FRAGMENT and self.oai is not None:
                 log.info("short fragment during playback ignored: %r", t)
                 self.user_text.pop()
                 asyncio.get_running_loop().create_task(self.oai.cancel_response())
                 return
-            if nwords:
+            if kind != EMPTY:
                 self.last_user_text_at = time.monotonic()
                 self._spk_start()
                 self._spk_pass2(force=True)
                 who = (self.speaker or {}).get("name") if (self.speaker or {}).get("status") == "known" else "Голос"
                 self.history.append(f"{who}: {t.strip()}")
-                self.last_user_nwords = nwords
+                self.last_user_nwords = word_count(t)
             elif self.oai is not None:
                 # Empty transcript = a VAD blip (echo tail, noise). The model tends to answer it with
                 # a hallucinated «Пока!» + end_conversation: cancel that response and drop its audio.
