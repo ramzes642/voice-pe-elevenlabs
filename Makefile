@@ -22,10 +22,11 @@ SERIAL      ?= $(firstword $(wildcard /dev/cu.usbmodem*))
 PY          ?= hwtest/.venv/bin/python
 
 RPI_BUILD   := $(RPI_DIR)/.esphome/build/home-assistant-voice/.pioenvs/home-assistant-voice
-DOCKER      := sudo docker run --rm --network host -v $(RPI_DIR):/config -v $(RPI_DIR)/.esphome:/cache $(ESPHOME_IMG)
+DOCKER_RUN  := sudo docker run --rm --network host -v $(RPI_DIR):/config -v $(RPI_DIR)/.esphome:/cache
+DOCKER      := $(DOCKER_RUN) $(ESPHOME_IMG)
 OUT         := $(FW_DIR)/v$(V)
 
-.PHONY: help sync build upload flash artifacts flash-usb logs test clean-build bridge-deploy bridge-install bridge-restart bridge-stop bridge-logs bridge-loopback ha-deploy ha-reload ha-restart ha-logs
+.PHONY: help sync build upload flash artifacts flash-usb logs test clean-build bridge-deploy bridge-install bridge-restart bridge-stop bridge-logs bridge-loopback ha-deploy ha-reload stop-test ha-restart ha-logs
 
 help:
 	@sed -n '2,12p' $(MAKEFILE_LIST)
@@ -36,15 +37,17 @@ sync:
 	ssh $(RPI) 'sudo mkdir -p $(RPI_DIR)/wake_words/sun && sudo cp /tmp/$(FW_YAML) $(RPI_DIR)/ \
 	  && cd /tmp && sudo cp $(MODEL_FILES) $(RPI_DIR)/wake_words/sun/ \
 	  && md5sum $(RPI_DIR)/$(FW_YAML) $(RPI_DIR)/wake_words/sun/sun.tflite'
-	@md5 -q $(FW_DIR)/$(FW_YAML) $(FW_DIR)/sun.tflite | sed 's/^/local  /'
+	@(md5sum $(FW_DIR)/$(FW_YAML) $(FW_DIR)/sun.tflite 2>/dev/null || md5 -r $(FW_DIR)/$(FW_YAML) $(FW_DIR)/sun.tflite) | sed 's/^/local  /'
 	rsync -a --delete $(FW_DIR)/components/ $(RPI):/tmp/fw_components/
 	ssh $(RPI) 'sudo rsync -a --delete /tmp/fw_components/ $(RPI_DIR)/components/'
 	rsync -a $(FW_DIR)/sounds/ $(RPI):/tmp/fw_sounds/
 	ssh $(RPI) 'sudo mkdir -p $(RPI_DIR)/sounds && sudo rsync -a /tmp/fw_sounds/ $(RPI_DIR)/sounds/'
+	rsync -a --delete $(FW_DIR)/patches/ $(RPI):/tmp/fw_patches/
+	ssh $(RPI) 'sudo rsync -a --delete /tmp/fw_patches/ $(RPI_DIR)/patches/'
 
-## build: compile on the Pi (first build downloads the IDF toolchain, tens of minutes; later ones take minutes)
+## build: compile on the Pi with $(FW_DIR)/patches applied to ESPHome (first build downloads the IDF toolchain, tens of minutes; later ones take minutes)
 build: sync
-	ssh $(RPI) 'cd $(RPI_DIR) && $(DOCKER) compile $(FW_YAML)'
+	ssh $(RPI) 'cd $(RPI_DIR) && $(DOCKER_RUN) --entrypoint /config/patches/compile.sh $(ESPHOME_IMG) $(FW_YAML)'
 
 ## upload: OTA from the Pi to the device
 upload:
@@ -118,6 +121,11 @@ ha-deploy:
 ## ha-reload: make the bridge pick up deployed code without restarting HA (waits for the conversation to end)
 ha-reload:
 	ssh $(RPI) 'sudo touch $(HA_CONFIG)/rtbridge.reload'
+
+## stop-test: arm the test of «стоп» over the speaker's own voice, then say «солнце моё» + «проверка» once per run
+STOP_TEST ?= AEC/NS NONE/IC
+stop-test:
+	ssh $(RPI) "echo $(STOP_TEST) | sudo tee $(HA_CONFIG)/rtbridge.stoptest && sudo touch $(HA_CONFIG)/rtbridge.reload"
 
 ## ha-restart: restart the Home Assistant container (ask the owner first — it is live home infrastructure)
 ha-restart:

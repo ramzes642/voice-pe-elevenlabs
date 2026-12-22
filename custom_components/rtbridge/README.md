@@ -40,10 +40,15 @@ Updating: `make ha-deploy`, then `make ha-reload` — the bridge re-imports its 
 running. A full HA restart is needed only for `__init__.py`, `config_flow.py`, `manifest.json` or the HTTP
 view. Code that does not import is ignored (the previous version keeps running, see the HA log).
 
+`make stop-test` arms a test of hearing «стоп» over the speaker's own voice: after it, «солнце моё» + «проверка» makes the
+speaker read for a minute while you say «стоп» after every number; both mic channels are recorded, each with its own
+stage of the XMOS processing, into `<config>/stop_test/`. Details in `stop_test.py`.
+
 Session start: the first 1.3 s of the mic feed are held back; the wake chime is located in them
 with a spectral template (`chime.py` + `wake_chime.wav`, must match the chime the firmware plays)
 and everything up to its end is zeroed, then the feed is sent. The bridge never sends a media_player STOP (it crashed the
-device); closing the paced HTTP stream ends playback within about a second.
+device; the cause and the fix are in `sun-wakeword/firmware/patches/`); closing the paced HTTP stream ends playback within
+about a second.
 
 Guards around tool calls: an action tool waits up to 1.5 s for the user's transcript and refuses
 if it carries no action verb; on/off polarity follows the transcript when the model heard the
@@ -73,4 +78,4 @@ the wake word or «stop» said to the device, idle timeout, max length.
 
 `__init__.py` setup/unload · `config_flow.py` UI flows · `bridge.py` sessions + tools ·
 `device.py` ESPHome native-API voice-assistant server · `http.py` chunked WAV view ·
-`openai_rt.py` Realtime WS on aiohttp · `const.py` defaults
+`openai_rt.py` Realtime WS on aiohttp · `stop_test.py` recording test for «стоп» · `const.py` defaults

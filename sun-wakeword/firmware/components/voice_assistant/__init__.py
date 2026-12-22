@@ -44,6 +44,8 @@ CONF_VOLUME_MULTIPLIER = "volume_multiplier"
 
 CONF_MICRO_WAKE_WORD = "micro_wake_word"
 CONF_WAKE_WORD = "wake_word"
+# rtbridge patch: keeps the last seconds the wake word model heard, see capture_wake()
+CONF_WAKE_CAPTURE_MICROPHONE = "wake_capture_microphone"
 
 CONF_CONVERSATION_TIMEOUT = "conversation_timeout"
 
@@ -106,6 +108,14 @@ CONFIG_SCHEMA = cv.All(
                     max=MAX_MICROPHONE_SOURCES,
                     msg=f"Voice Assistant supports at most {MAX_MICROPHONE_SOURCES} microphone sources",
                 ),
+            ),
+            cv.Optional(
+                CONF_WAKE_CAPTURE_MICROPHONE
+            ): microphone.microphone_source_schema(
+                min_bits_per_sample=16,
+                max_bits_per_sample=16,
+                min_channels=1,
+                max_channels=1,
             ),
             cv.Exclusive(CONF_MEDIA_PLAYER, "output"): cv.use_id(
                 media_player.MediaPlayer
@@ -193,6 +203,11 @@ FINAL_VALIDATE_SCHEMA = cv.All(
                     "voice_assistant", sample_rate=16000
                 )
             ),
+            cv.Optional(
+                CONF_WAKE_CAPTURE_MICROPHONE
+            ): microphone.final_validate_microphone_source_schema(
+                "voice_assistant", sample_rate=16000
+            ),
         },
         extra=cv.ALLOW_EXTRA,
     ),
@@ -210,6 +225,11 @@ async def to_code(config):
     if len(mic_sources) > 1:
         mic_source2 = await microphone.microphone_source_to_code(mic_sources[1])
         cg.add(var.set_microphone_source2(mic_source2))
+
+    if wake_mic := config.get(CONF_WAKE_CAPTURE_MICROPHONE):
+        # passive: only listens while micro_wake_word keeps the microphone running
+        wake_source = await microphone.microphone_source_to_code(wake_mic, passive=True)
+        cg.add(var.set_wake_capture_source(wake_source))
 
     if CONF_MICRO_WAKE_WORD in config:
         mww = await cg.get_variable(config[CONF_MICRO_WAKE_WORD])

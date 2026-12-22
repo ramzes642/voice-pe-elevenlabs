@@ -278,6 +278,35 @@ rsync -av rpi:/tmp/s/ audio_data/positives_my/
 
 ---
 
+### 5.1. Запись самих срабатываний (для дообучения на ложных)
+
+Рекордер выше пишет то, что сказано **после** срабатывания. Чтобы узнать, **на что** сработала модель,
+прошивка всегда держит в PSRAM последние 2.56 с звука, который слышит модель (канал 1, усиление 4). В
+момент срабатывания, до сигнала, запись замораживается (`capture_wake()` в патче `voice_assistant`) и
+уходит в rtbridge вместе с живым звуком. Мост кладёт её на малину в `/root/ha-config/wake_clips/`:
+`<UTC>.wav` и `<UTC>.json` с догадкой, ложное ли это (по ходу разговора). Хранится 1000 последних,
+выключается той же настройкой, что и запись разговоров.
+
+Обычный цикл, когда накопилось хотя бы 30–50 ложных:
+
+```bash
+python3 scripts/wake_clips.py pull       # забрать с малины в data/wake_clips/raw
+python3 scripts/wake_clips.py review     # http://127.0.0.1:8377 — послушать: да / ложное / непонятно
+source .venv/bin/activate
+python scripts/prepare_wake_clips.py     # → precomputed_features/{negative_fa,positive_live}
+TRAIN_MODE=fresh bash scripts/train_v2.sh   # сам добавит оба источника в конфиг
+python scripts/wake_clips.py score firmware/sun.tflite trained_models/sun_v2_<ts>/tflite_stream_state_internal_quant/stream_state_internal_quant.tflite
+```
+
+- Догадка моста — только подсказка: «солнце моё» и потом тишина выглядят как ложное. В обучение идёт
+  лишь то, что размечено на слух.
+- Пятая часть записей в обучение не попадает никогда. Новую модель ставить, если на отложенных ложных
+  она срабатывает реже, а на настоящих и на диктофонных записях не хуже.
+- Пропуски (сказали, а колонка не сработала) так не поймать: записывается только срабатывание.
+- Это записи из дома, а репозиторий публичный: `data/` в `.gitignore`, не коммитить.
+
+---
+
 ## 6. Сборка и прошивка ESPHome
 
 > **Короткий путь:** из корня репозитория `make flash` (sync → compile на малинке → OTA →
@@ -311,8 +340,12 @@ ssh rpi 'sudo cp /tmp/sun.tflite /tmp/sun.json /opt/wake_words/sun/ && \
 
 ```bash
 ssh rpi 'cd /opt && sudo docker run --rm -v /opt:/config -v /opt/.esphome:/cache \
-  ghcr.io/esphome/esphome:latest compile home-assistant-voice-sun.yaml'
+  --entrypoint /config/patches/compile.sh ghcr.io/esphome/esphome:latest home-assistant-voice-sun.yaml'
 ```
+
+`compile.sh` накладывает `firmware/patches/*.patch` на ESPHome внутри контейнера и собирает (`make sync` кладёт их в
+`/opt/patches`). Сборка без патчей, например из ESPHome dashboard, остановится с ошибкой про
+`ESPHOME_MAIN_TASK_NOTIFY_INDEX`: такая прошивка падала бы на «стоп».
 
 Первая сборка качает тулчейн IDF и идёт долго (десятки минут на малине), последующие — минуты.
 
@@ -354,6 +387,12 @@ esptool.py --chip esp32s3 --port /dev/ttyACM0 write_flash 0x0 firmware/v14/firmw
    (перехват подписки голосового ассистента для rtbridge; фикс null-pointer при ответе не-владельцу),
    `make sync` кладёт их в `/opt/components` на малинке.
 5. `media_player.announcement_pipeline.format: NONE` — включает все кодеки (rtbridge стримит WAV).
+6. `voice_assistant.wake_capture_microphone` + `id(va).capture_wake()` в `on_wake_word_detected` — запись
+   момента срабатывания (раздел 5.1). Источник должен совпадать с `micro_wake_word.microphone`.
+7. `media_player.on_announcement` / `on_state` + `control_leds` — всё, что Home Assistant произносит через колонку сам
+   (ответы Hermes, напоминания), крутит кольцо и останавливается словом «стоп», как ответ внутри разговора.
+8. `patches/esphome-20326.patch` — исправление самого ESPHome (вошло в 2026.10.0): `media_player.stop` на ещё не
+   докачанном сообщении перезагружал колонку. При переходе на 2026.10+ патч перестанет накладываться, тогда его удалить.
 
 `sun.json`: `probability_cutoff: 0.65` (перекрывается пресетом из YAML при старте),
 `sliding_window_size: 10`, `tensor_arena_size: 30000`.

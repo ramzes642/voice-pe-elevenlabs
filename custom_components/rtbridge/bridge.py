@@ -7,11 +7,13 @@ import logging
 import os
 import re
 import time
+from dataclasses import dataclass
 
 import aiohttp
 import numpy as np
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.components import zeroconf
 from homeassistant.components.homeassistant.exposed_entities import async_should_expose
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
@@ -32,7 +34,9 @@ from .hermes import (DELIVERED, FAILED, REPORT_BUDGET, REPORT_DELAYS, VOICE_BUDG
                      deliver)
 from .http import Stream, new_stream
 from .openai_rt import RealtimeSession
-from .transcript import ECHO, EMPTY, FRAGMENT, classify, word_count
+from .stop_test import StopTest, arm as arm_stop_test, wants_test
+from .transcript import ECHO, EMPTY, FRAGMENT, classify, is_stop, word_count
+from .wake_clip import WakeClip, guess, save as save_wake_clip
 
 log = logging.getLogger(__name__)
 MIC_RATE, OAI_RATE = 16000, 24000
@@ -334,15 +338,30 @@ SPK_LEARN_MIN, SPK_LEARN_MAX, SPK_LEARN_MARGIN = 0.30, 0.60, 0.20         # int1
 CONTEXT_S = 120.0     # the previous conversation is passed to the next one if it ended less than this ago
 NO_VOICE_S = 3.5      # s after the wake word with no speech → false wake (real requests start within 2.8 s)
 NO_VOICE_READY_S = 1.5   # … but at least this long after OpenAI connected and got the held audio
+ECHO_TAIL_S = 0.4       # speech that begins this soon after playback is still the speaker's own voice
+REPLY_HOLD_S = 1.5      # max wait for the transcript before answering speech heard over our own voice
+ECHO_WAIT_S = 4.0       # max wait for the transcript of speech heard over the confirmation
 TRANSCRIPT_WAIT_S = 1.5  # speech just stopped: its transcript may still be on the way
 STRANGER_IDLE_S = 3.0    # silence limit when neither the voice nor any action says it is a real request
 CHIME_FADE_S = 0.03   # fade the user's audio back in instead of a hard zero → speech edge
+
+
+@dataclass
+class Utterance:
+    """What was going on when the VAD heard speech begin; the transcript comes seconds later."""
+    started: float
+    overlapped: bool          # the device was playing: most likely its own voice
+    agent_text: str           # what it was saying
+    agent_unfinished: bool    # … and that text was still on its way
+    done: bool = False        # transcript received
 
 
 class Session:
     def __init__(self, bridge: "RtBridge", conversation_id: str, wake_word: str | None):
         self.b = bridge
         self.id = conversation_id or f"s{int(time.time())}"
+        self.wake_word = wake_word
+        self.wake_clip = WakeClip()       # what the wake word model heard, for retraining on false wakes
         self.t0 = time.monotonic()
         self.ready_at = float("inf")      # when the OpenAI session became ready
         self.ending = False
@@ -367,7 +386,10 @@ class Session:
         self.spk_pass1_len = 0
         self.speaker: dict | None = None  # speaker-id result: status known/unsure/stranger, name, score
         self.did_action = False           # a tool other than end_conversation ran (the user really talked to us)
-        self.stream_is_echo_reply = False
+        self.utterances: dict[str, Utterance] = {}   # by OpenAI item id
+        self.utterance: Utterance | None = None      # the latest one
+        self._stop_task: asyncio.Task | None = None  # not in _tasks: end() cancels those
+        self.held_reply: list[bytes] = []            # its answer, while it may still turn out to be an echo
         self.agc_env = 8000.0            # ch0 (XMOS AGC) speech sits around 0.25-0.9 FS; start near x2
         self.agc_gain = self.b.mic_gain
         self.noise_floor = 32767.0
@@ -399,6 +421,8 @@ class Session:
         """Session start: hold the first HOLD_S of the feed, find the wake chime in it (its offset
         varies with the ring-buffer pre-roll, 0.5-0.9 s), zero it, then push the held audio through
         the normal path. A fixed mute either let the chime through or ate the user's first word."""
+        if self.wake_clip.add(data, data2):
+            return
         if self.hold is not None:
             self.mic_chunks += 1
             if data:
@@ -665,7 +689,8 @@ class Session:
             self.rec = bytearray()          # collected in memory, written at session end off the loop
         self.rec += data
 
-    async def end(self, reason: str):
+    async def end(self, reason: str, hand_over: bool = False):
+        """`hand_over`: the device goes on streaming, for the StopTest that follows."""
         if self.ending:
             return
         self.ending = True
@@ -697,17 +722,36 @@ class Session:
                 with open(path[:-4] + ".json", "w") as f:
                     json.dump(meta, f, ensure_ascii=False)
             await self.b.hass.async_add_executor_job(_write_spk)
+        await self._save_wake_clip(reason)
         await self._spk_learn(reason)
         if self.history:
             self.b.last_context = (time.monotonic(), self.history[-8:])
-        self.b.dev.session_end()
-        self.b.hass.bus.async_fire("rtbridge_session", {"state": "idle", "session": self.id, "reason": reason,
-                                                         "heard_voice": bool(self.user_text),
-                                                         "speaker": (self.speaker or {}).get("name") or "",
-                                                         "speaker_status": (self.speaker or {}).get("status") or ""})
+        if not hand_over:
+            self.b.dev.session_end()
+            self.b.hass.bus.async_fire("rtbridge_session", {"state": "idle", "session": self.id, "reason": reason,
+                                                             "heard_voice": bool(self.user_text),
+                                                             "speaker": (self.speaker or {}).get("name") or "",
+                                                             "speaker_status": (self.speaker or {}).get("status") or ""})
         for t in self._tasks:
             if t is not asyncio.current_task():
                 t.cancel()
+
+    async def _save_wake_clip(self, reason: str):
+        if not self.b.record or not self.wake_clip.count:
+            return                          # recording is off, or stock firmware / a button press
+        pcm = self.wake_clip.pcm
+        if pcm is None:
+            log.info("wake clip incomplete, not saved")
+            return
+        meta = {"session": self.id, "wake_word": self.wake_word or "", "reason": reason,
+                "guess": guess(self.did_action, self._maybe_false_wake(), reason),
+                "speaker": self.speaker, "user": self.user_text[-6:]}
+        try:
+            path = await self.b.hass.async_add_executor_job(
+                save_wake_clip, self.b.hass.config.path("wake_clips"), time.strftime("%Y%m%d_%H%M%S"), pcm, meta)
+            log.info("wake clip saved: %s (%s)", path, meta["guess"])
+        except OSError as e:
+            log.warning("wake clip not saved: %s", e)
 
     def _maybe_false_wake(self) -> bool:
         """Something was heard, but nothing was done and the voice is not one of ours: TV or room noise.
@@ -749,6 +793,32 @@ class Session:
         agent_text = {"cur": ""}
 
         def on_audio(pcm: bytes):
+            if self._stop_task:
+                return                           # already leaving
+            u = self.utterance
+            if u and (u.overlapped or self.b.stop_test) and not u.done and not self.oai.response_own:
+                # An answer to what may be our own echo (or the request for the stop test): it is ready
+                # ~0.3 s before the transcript that tells.
+                if not self.held_reply:
+                    self._tasks.append(asyncio.create_task(release_later(u)))
+                self.held_reply.append(pcm)
+                return
+            play(pcm)
+
+        async def release_later(u: Utterance):
+            await asyncio.sleep(REPLY_HOLD_S)
+            if self.utterance is u and not u.done:
+                u.done = True                    # no transcript: better answer an echo than ignore a person
+                release_reply()
+
+        def release_reply():
+            held, self.held_reply = self.held_reply, []
+            for pcm in held:
+                play(pcm)
+            if held and not self.oai.response_active:
+                self.stream.close()              # it had been generated in full while held
+
+        def play(pcm: bytes):
             if self.stream is None or self.stream.closed:
                 if self.pending_end and not self.pending_end_audio_at:
                     self.pending_end_audio_at = time.monotonic()   # the confirmation starts playing
@@ -760,34 +830,40 @@ class Session:
             self.stream.push(pcm)
 
         def on_audio_done():
-            if self.stream:
+            if self.stream and not self.held_reply:
                 self.stream.close()
 
-        def on_speech_started():
+        def on_speech_started(item_id: str):
+            self.held_reply = []
+            self.utterance = self.utterances[item_id] = Utterance(
+                time.monotonic(), self.stream is not None and dev.recently_playing(ECHO_TAIL_S),
+                self.last_agent_text, self.oai.response_active)
             if self.stream and not self.stream.closed:
                 self.stream.close(discard=True)      # EOF ends the paced stream within ~lead s
             # No media_player STOP: every STOP of a chunked stream the device was still reading has
             # ended in an interrupt-WDT crash in lwIP (select waiter signalled on a freed socket).
             dev.user_speaking()
 
-        def on_user(t: str):
+        def on_user(t: str, item_id: str):
             log.info("USER:  %s", t); self.user_text.append(t)
-            started = (self.oai.speech_started_at if self.oai is not None else None) or time.monotonic()
-            kind = classify(t, self.last_agent_text, 0 < self.first_audio_at < started, dev.recently_playing(1.0))
-            if kind == ECHO:
-                log.info("echo of the agent's own speech ignored: %r", t)
+            u = self.utterances.pop(item_id, None) or Utterance(time.monotonic(), False, self.last_agent_text, False)
+            u.done = True
+            kind = classify(t, u.agent_text, 0 < self.first_audio_at < u.started, u.overlapped)
+            if kind in (ECHO, FRAGMENT):
+                log.info("echo of the agent's own speech ignored: %r" if kind == ECHO
+                         else "short fragment during playback ignored: %r", t)
                 self.user_text.pop()
-                if self.oai is not None:
-                    asyncio.get_running_loop().create_task(self.oai.cancel_response())
-                    if self.stream and not self.stream.closed and self.stream_is_echo_reply:
-                        self.stream.close(discard=True)
+                drop_reply(item_id, forget=True)
                 return
-            if kind == FRAGMENT and self.oai is not None:
-                log.info("short fragment during playback ignored: %r", t)
-                self.user_text.pop()
-                asyncio.get_running_loop().create_task(self.oai.cancel_response())
+            if kind != EMPTY and is_stop(t):
+                self._stop_task = asyncio.get_running_loop().create_task(self.end("stop word"))
+                return
+            if kind != EMPTY and self.b.stop_test and wants_test(t):
+                self._stop_task = asyncio.get_running_loop().create_task(self.b.start_stop_test())
                 return
             if kind != EMPTY:
+                if u is self.utterance:
+                    release_reply()
                 self.last_user_text_at = time.monotonic()
                 self._spk_start()
                 self._spk_pass2(force=True)
@@ -797,13 +873,22 @@ class Session:
             elif self.oai is not None:
                 # Empty transcript = a VAD blip (echo tail, noise). The model tends to answer it with
                 # a hallucinated «Пока!» + end_conversation: cancel that response and drop its audio.
-                asyncio.get_running_loop().create_task(self.oai.cancel_response())
-                if self.stream and not self.stream.closed:
-                    self.stream.close(discard=True)
+                drop_reply(item_id)
+
+        def drop_reply(item_id: str, forget: bool = False):
+            if not self.oai.drop_reply(item_id, forget):
+                return
+            if self.held_reply:
+                self.held_reply = []             # nobody has heard any of it
+            elif self.stream:
+                self.stream.close(discard=True)
+                self.stream.discard = True       # complete but still being paced out: stop that too
 
         def on_agent(t: str):
             log.info("AGENT: %s", t); agent_text["cur"] = ""
             self.last_agent_text = t
+            if self.utterance and self.utterance.agent_unfinished:
+                self.utterance.agent_text, self.utterance.agent_unfinished = t, False
             if t.strip():
                 self.history.append(f"Ты: {t.strip()}")
 
@@ -1366,6 +1451,12 @@ class Session:
         reason = self.pending_end
         await self.b.dev.wait_playback_done(15)
         await asyncio.sleep(0.3)
+        # Speech that began while «Готово» was playing is most likely its echo. It used to keep every such
+        # session open, and the speaker went on talking to itself: wait for the transcript to tell.
+        u, waited = self.utterance, time.monotonic()
+        while (not self.pending_end_force and u and u.overlapped and not u.done and u is self.utterance
+               and time.monotonic() - waited < ECHO_WAIT_S):
+            await asyncio.sleep(0.1)
         # Keep the session only if the user really said something after the command (a non-empty
         # transcript) or is talking right now; a VAD blip from the echo of «Готово» does not count.
         # The command's own transcript arrives after the tool call — only text that came in after the
@@ -1427,15 +1518,20 @@ class RtBridge:
         self.base_url = (o.get(OPT_AUDIO_BASE_URL) or get_url(hass, allow_external=False, allow_cloud=False,
                                                                 allow_ip=True, require_ssl=False)).rstrip("/")
         self.dev: VoicePE | None = None
-        self.session: Session | None = None
+        self.session: Session | StopTest | None = None
+        self.stop_test: list[tuple[str, str]] = []   # runs still to do, see stop_test.py
+        self._arming: asyncio.Task | None = None
 
     async def start(self):
         self.dev = VoicePE(self.entry.data[CONF_HOST], self.entry.data[CONF_NOISE_PSK],
                            on_start=self._on_start, on_audio=self._on_audio, on_stop=self._on_stop)
-        await self.dev.start()
+        await self.dev.start(await zeroconf.async_get_instance(self.hass))
+        self._arming = asyncio.create_task(arm_stop_test(self))
         log.info("rtbridge started for %s (audio via %s, commands → %s)", self.entry.data[CONF_HOST], self.base_url, self.command_agent)
 
     async def stop(self):
+        if self._arming:
+            self._arming.cancel()
         if self.session:
             await self.session.end("integration unloaded")
         if self.dev:
@@ -1450,6 +1546,13 @@ class RtBridge:
         self.hass.bus.async_fire("rtbridge_session", {"state": "listening", "session": self.session.id,
                                                       "wake_word": wake_word or ""})
         await self.session.start()
+
+    async def start_stop_test(self):
+        session = self.session
+        await session.end("stop test", hand_over=True)
+        if self.session is session:             # the device has not started over meanwhile
+            self.session = StopTest(self, self.stop_test[0])
+            await self.session.start()
 
     async def _on_audio(self, data: bytes, data2: bytes | None):
         if self.session and not self.session.ending:

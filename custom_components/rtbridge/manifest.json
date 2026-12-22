@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "config_flow": true,
   "dependencies": ["http", "conversation", "esphome"],
-  "after_dependencies": ["esphome"],
+  "after_dependencies": ["zeroconf"],
   "documentation": "https://github.com/ramzes642/voice-pe-elevenlabs/tree/main/custom_components/rtbridge",
   "issue_tracker": "https://github.com/ramzes642/voice-pe-elevenlabs/issues",
   "codeowners": ["@ramzes642"],

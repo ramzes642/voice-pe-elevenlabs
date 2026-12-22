@@ -81,6 +81,9 @@ esp32:
       CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC: "y"
       CONFIG_MBEDTLS_SSL_PROTO_TLS1_3: "y"  # TLS1.3 support isn't enabled by default in IDF 5.1.5
 
+      # rtbridge: for patches/esphome-20326.patch
+      CONFIG_FREERTOS_TASK_NOTIFICATION_ARRAY_ENTRIES: "2"
+
 wifi:
   id: wifi_id
   ssid: !secret wifi_ssid
@@ -262,7 +265,8 @@ switch:
           id: media_mixing_input
           decibel_reduction: 20
           duration: 0.0s
-      # Enable stop wake word
+      # Enable stop wake word (rtbridge: with its own cutoff, a reply may have left the lower one)
+      - lambda: id(stop).set_probability_cutoff(id(stop).get_default_probability_cutoff());
       - micro_wake_word.enable_model: stop
       # Ring timer
       - script.execute: ring_timer
@@ -1081,6 +1085,9 @@ script:
             id(control_leds_voice_assistant_error_phase).execute();
           } else if (id(voice_assistant_phase) == ${voice_assist_not_ready_phase_id}) {
             id(control_leds_voice_assistant_not_ready_phase).execute();
+          } else if (id(http_announcement_source).get_state() == media_source::MediaSourceState::PLAYING) {
+            // rtbridge: a message from Home Assistant (Hermes' answers, reminders), outside a session
+            id(control_leds_voice_assistant_replying_phase).execute();
           } else if (id(is_timer_active)) {
             id(control_leds_timer_ticking).execute();
           } else if (id(master_mute_switch).state) {
@@ -1486,12 +1493,14 @@ script:
             media_player.is_announcing:
               id: external_media_player
           timeout: 5s
-      - delay: 1s
+      # rtbridge: no extra second here. A freshly enabled model ignores its first second anyway, and with the
+      # stock delay «стоп» was only heard 2 s into the reply, when a short one is almost over.
       # Enable stop wake word
       - if:
           condition:
             switch.is_off: timer_ringing
           then:
+            - lambda: id(stop).set_probability_cutoff(static_cast<uint8_t>(id(stop_word_cutoff).state * 255.0f));
             - micro_wake_word.enable_model: stop
             - wait_until:
                 not:
@@ -1502,6 +1511,42 @@ script:
                   switch.is_off: timer_ringing
                 then:
                   - micro_wake_word.disable_model: stop
+
+  # rtbridge: «стоп» (or the wake word) over a reply or a message: fall silent at once. The bridge ends its reply itself,
+  # but the 0.6 s it had sent ahead would still be played.
+  - id: silence_reply
+    mode: restart
+    then:
+      - mixer_speaker.apply_ducking:
+          id: announcement_mixing_input
+          decibel_reduction: 51
+          duration: 0.0s
+      - wait_until:
+          condition:
+            not:
+              media_player.is_announcing:
+                id: external_media_player
+          timeout: 1500ms
+      # Still playing: not the bridge's reply but a message from Home Assistant that came during the session.
+      - if:
+          condition:
+            media_player.is_announcing:
+              id: external_media_player
+          then:
+            - media_player.stop:
+                announcement: true
+                id: external_media_player
+            - wait_until:
+                condition:
+                  not:
+                    media_player.is_announcing:
+                      id: external_media_player
+                timeout: 3s
+      - delay: 300ms
+      - mixer_speaker.apply_ducking:
+          id: announcement_mixing_input
+          decibel_reduction: 0
+          duration: 0.0s
 
 i2s_audio:
   - id: i2s_output
@@ -1658,6 +1703,18 @@ media_player:
           id: media_mixing_input
           decibel_reduction: 20
           duration: 0.0s
+      # rtbridge: anything spoken over HTTP can be stopped by «стоп» and turns the LED ring, not only a reply within a
+      # session (on_tts_start has done it by now): Home Assistant speaks through this media player as well. The wake chime
+      # and the other built-in sounds are files, not HTTP.
+      - if:
+          condition:
+            and:
+              - lambda: return id(http_announcement_source).get_state() == media_source::MediaSourceState::PLAYING;
+              - not:
+                  script.is_running: activate_stop_word_once
+          then:
+            - script.execute: control_leds
+            - script.execute: activate_stop_word_once
     on_state:
       if:
         condition:
@@ -1672,6 +1729,7 @@ media_player:
               id: media_mixing_input
               decibel_reduction: 0
               duration: 1.0s
+          - script.execute: control_leds  # rtbridge: a message is over
 
 voice_kit:
   id: voice_kit_component
@@ -1741,7 +1799,8 @@ micro_wake_word:
                     condition:
                       voice_assistant.is_running:
                     then:
-                      voice_assistant.stop:
+                      - script.execute: silence_reply
+                      - voice_assistant.stop:
                     # Stop any other media player announcement
                     else:
                       - if:
@@ -1749,11 +1808,20 @@ micro_wake_word:
                             media_player.is_announcing:
                               id: external_media_player
                           then:
+                            - lambda: |-
+                                // rtbridge: stopping a stream that is still being downloaded crashes the device without
+                                // patches/esphome-20326.patch, so do not compile without it (`make build` applies it).
+                                static_assert(ESPHOME_MAIN_TASK_NOTIFY_INDEX == 1);
+                                // At WARN, so that Home Assistant's log shows it
+                                ESP_LOGW("message", "Stopped by voice: %s", wake_word.c_str());
+                            - script.execute: silence_reply
                             - media_player.stop:
                                 announcement: true
                                 id: external_media_player
                           # Start the voice assistant and play the wake sound, if enabled
                           else:
+                            # Before the chime: freeze the audio that triggered the detection
+                            - lambda: id(va).capture_wake();
                             - if:
                                 condition:
                                   switch.is_on: wake_sound
@@ -1762,11 +1830,28 @@ micro_wake_word:
                                       id: play_sound
                                       priority: true
                                       sound_file: "wake_word_triggered_sound"
-                                  # rtbridge: the mic stream starts with ~0.5 s of ring-buffer pre-roll; wait until the chime
-                                  # (0.31 s) has left the pre-roll before starting. Words said meanwhile still arrive via the pre-roll.
-                                  - delay: 800ms
+                                  # rtbridge: the mic stream starts with ~0.5 s of ring-buffer pre-roll. Start almost at once so
+                                  # words said right after the chime are in the pre-roll (an 800 ms wait lost «Включи свет» of
+                                  # «Включи свет на кухне»); the bridge mutes the chime's 0.31 s in the feed itself.
+                                  - delay: 100ms
                             - voice_assistant.start:
                                 wake_word: !lambda return wake_word;
+
+number:
+  # rtbridge: how sure the stop word model must be while the speaker itself is talking. Its own voice scores about 0 there
+  # and «стоп» said over it 0.03-0.74, so the stock 0.5 missed seven of ten (measured with rtbridge's stop_test.py).
+  - platform: template
+    name: "Stop word cutoff while speaking"
+    id: stop_word_cutoff
+    entity_category: config
+    disabled_by_default: true
+    optimistic: true
+    restore_value: true
+    initial_value: 0.07
+    min_value: 0.02
+    max_value: 0.9
+    step: 0.01
+    mode: box
 
 select:
   - platform: template
@@ -1807,6 +1892,38 @@ select:
           id(hey_jarvis).set_probability_cutoff(212);
           id(hey_mycroft).set_probability_cutoff(237);
         }
+  # rtbridge: which output of the XMOS pipeline each microphone channel carries: NONE (raw microphone) → AEC (our own
+  # voice subtracted) → IC (+ interference cancelled) → NS (+ noise suppressed) → AGC (+ automatic gain). Switched by the
+  # bridge, for tests of hearing «стоп» over the speaker's own voice. Back to the defaults after a reboot.
+  # The options are in the order of voice_kit::PipelineStages.
+  - platform: template
+    name: "Mic channel 0 stage"
+    id: mic_channel_0_stage
+    optimistic: true
+    restore_value: false
+    entity_category: config
+    disabled_by_default: true
+    options: ["NONE", "AEC", "IC", "NS", "AGC"]
+    initial_option: "AGC"
+    on_value:
+      - lambda: |-
+          id(voice_kit_component).set_channel_0_stage(static_cast<voice_kit::PipelineStages>(i));
+          if (id(voice_kit_component).is_ready())  // while booting voice_kit writes them itself
+            id(voice_kit_component).write_pipeline_stages();
+  - platform: template
+    name: "Mic channel 1 stage"
+    id: mic_channel_1_stage
+    optimistic: true
+    restore_value: false
+    entity_category: config
+    disabled_by_default: true
+    options: ["NONE", "AEC", "IC", "NS", "AGC"]
+    initial_option: "NS"
+    on_value:
+      - lambda: |-
+          id(voice_kit_component).set_channel_1_stage(static_cast<voice_kit::PipelineStages>(i));
+          if (id(voice_kit_component).is_ready())
+            id(voice_kit_component).write_pipeline_stages();
 
 voice_assistant:
   id: va
@@ -1815,6 +1932,12 @@ voice_assistant:
       channels: 0
     - microphone: i2s_mics
       channels: 1
+  # rtbridge: what the wake word model hears (must match micro_wake_word.microphone above). The last 2.56 s
+  # before a detection go to the bridge, which saves them for retraining the model on false wakes.
+  wake_capture_microphone:
+    microphone: i2s_mics
+    channels: 1
+    gain_factor: 4
   media_player: external_media_player
   micro_wake_word: mww
   use_wake_word: false

@@ -27,6 +27,7 @@ from aioesphomeapi import (
     MediaPlayerInfo,
     MediaPlayerState,
     ReconnectLogic,
+    SelectInfo,
     VoiceAssistantAudioSettings,
     VoiceAssistantEventType as EV,
 )
@@ -55,6 +56,8 @@ class VoicePE:
         self.on_start, self.on_audio, self.on_stop = on_start, on_audio, on_stop
         self.media_key: int | None = None
         self.media_state: MediaPlayerState | None = None
+        self.volume: float | None = None
+        self._stage_keys: dict[int, int] = {}     # microphone channel → select entity
         self.connected = asyncio.Event()
         self._unsub_va = None
         self._reconnect: ReconnectLogic | None = None
@@ -64,9 +67,11 @@ class VoicePE:
         self.idle_since: float = 0.0
 
     # ---- lifecycle --------------------------------------------------------------------
-    async def start(self):
+    async def start(self, zeroconf_instance):
+        """`zeroconf_instance`: Home Assistant's shared one. Left without it, aioesphomeapi asks for one of its own once
+        the device is away, is given the shared one all the same, and closes it for the whole of HA in stop()."""
         self._reconnect = ReconnectLogic(client=self.client, on_connect=self._on_connect,
-                                         on_disconnect=self._on_disconnect, zeroconf_instance=None,
+                                         on_disconnect=self._on_disconnect, zeroconf_instance=zeroconf_instance,
                                          name="voice-pe", on_connect_error=self._on_connect_error)
         await self._reconnect.start()
 
@@ -84,16 +89,20 @@ class VoicePE:
                  info.esphome_version, info.voice_assistant_feature_flags_compat(self.client.api_version))
         entities, _services = await self.client.list_entities_services()
         self.media_key = None
+        self._stage_keys = {}
         for e in entities:
             if isinstance(e, MediaPlayerInfo):
                 self.media_key = e.key
                 log.info("media_player entity: %s key=%s", e.object_id, e.key)
+            elif isinstance(e, SelectInfo) and (m := re.fullmatch(r"mic_channel_([01])_stage", e.object_id)):
+                self._stage_keys[int(m[1])] = e.key
         if self.media_key is None:
             log.error("device has no media_player entity — cannot play responses")
         self.client.subscribe_states(self._on_state)
         self._unsub_va = self.client.subscribe_voice_assistant(
             handle_start=self._handle_start, handle_stop=self._handle_stop, handle_audio=self._handle_audio)
         self.connected.set()
+        self.set_mic_stages()               # a test may have been cut short by the disconnect
         log.info("subscribed as the device's voice assistant")
 
     async def _on_disconnect(self, expected: bool):
@@ -103,7 +112,7 @@ class VoicePE:
 
     def _on_state(self, state):
         if isinstance(state, MediaPlayerEntityState) and state.key == self.media_key:
-            self.media_state = state.state
+            self.media_state, self.volume = state.state, state.volume
             log.info("media_player state: %s", state.state)
             if state.state in (MediaPlayerState.IDLE, MediaPlayerState.NONE, MediaPlayerState.PAUSED):
                 self._player_idle.set()
@@ -132,6 +141,16 @@ class VoicePE:
     def event(self, ev: EV, data: dict[str, str] | None = None):
         if self.connected.is_set():
             self.client.send_voice_assistant_event(ev, data)
+
+    def set_mic_stages(self, ch0: str = "AGC", ch1: str = "NS") -> bool:
+        """Which output of the XMOS pipeline each microphone channel carries: NONE (raw microphone) → AEC (our own
+        voice subtracted) → IC (+ interference cancelled) → NS (+ noise suppressed) → AGC (+ automatic gain). Everything else
+        here, and the wake word on channel 1, relies on the defaults. False: the firmware cannot switch."""
+        if len(self._stage_keys) < 2 or not self.connected.is_set():
+            return False
+        for channel, stage in enumerate((ch0, ch1)):
+            self.client.select_command(self._stage_keys[channel], stage)
+        return True
 
     def session_begin(self):
         """Lights/phase on the device: pipeline running, waiting for the user."""

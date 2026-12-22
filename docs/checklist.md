@@ -113,7 +113,8 @@ Goal: «солнце моё» → live full-duplex conversation through the ко
       not a response/tool in flight, not playback). Custom wake chime siri-start.mp3 (fw v20)
 - [ ] Residual: rare device reboot at session end (lwIP select assert; heap corruption at next
       allocate_buffers_) — 2 in ~40 sessions, both after idle-timeout ends — lwIP select/semaphore assert in tcp_input (not in
-      our code; device recovers in ~10 s and the bridge reconnects). Investigate if it becomes frequent
+      our code; device recovers in ~10 s and the bridge reconnects). Investigate if it becomes frequent.
+      Probably the same pthread_join() bug as in the STOP crash below, fixed 2026-12-22: watch whether it comes back
 - [x] Far-field hearing (2026-10-03 evening): the bridge's recording was clean but OpenAI heard
       «Выключи свет на кухне» as «Это не всегда» → replaying the recording into a Realtime session
       (`hwtest/rt_replay.py`) showed `noise_reduction: far_field` cutting the turn after 1 s and
@@ -145,6 +146,54 @@ Goal: «солнце моё» → live full-duplex conversation through the ко
       the TV remote when ADB is down, flag set before the pause, session end cancels a pending ADB check,
       and `androidtv_adb_reconnect` reloads the integration
 - [x] Bridge code reloads without an HA restart: `make ha-deploy ha-reload`
+- [x] That reload closed Home Assistant's shared Zeroconf (2026-12-22 01:06 UTC, first reload after the device had
+      rebooted): no mDNS in all of HA, and pychromecast wrote 1 MB/s of errors to the log. aioesphomeapi took the shared
+      instance for its own; now it is handed over explicitly (`VoicePE.start`). An HA restart brings Zeroconf back
+- [~] Record what made the wake word fire, to retrain the model on false wakes: firmware keeps the last 2.56 s
+      and sends it to the bridge → `wake_clips/` on the Pi → `sun-wakeword/scripts/wake_clips.py`
+      (pull / review / score) → `prepare_wake_clips.py` (sun-wakeword/README.md 5.1). Flashed and
+      confirmed live 2026-12-22 (2 of 2 wakes saved whole, the model scores them 1.0 offline). Next: collect
+      30-50 false wakes, retrain
+- [~] The speaker talked to its own echo for 30 s after «Готово» (2026-12-22 00:57 UTC). Echo is now judged by when
+      the speech BEGAN (over our playback), not by when its transcript arrived, and tolerates misheard words; the
+      session waits for that transcript before deciding that the user goes on; the answer to an echo is held back
+      and dropped instead of cancelled too late; the echo is removed from the model's context.
+      `tests/test_transcript.py`, `tests/test_openai_rt.py` + a replay against a fake server. Confirm by voice.
+      Cost: one or two words said over the speaker are ignored unless they are a command («стоп», «выключи…»)
+- [~] «Стоп» while the speaker is talking (2026-12-22 01:09 UTC: not heard). Measured with `make stop-test` at full volume,
+      ten «стоп» per channel: the built-in `stop` model scores them 0.03-0.74 over the speaker's voice (0.97-0.99 in
+      silence), so its cutoff of 0.5 caught 3 of 10. The speaker's own voice scores ~0, so the cutoff during a reply is now
+      0.07 (flashed 2026-12-22): 9 of 10 on the same recording. On 273 recorded replies (13.5 min) that gives three stops: the user's «стоп»,
+      the user's «Солнце!» and one false. Somebody else talking over a reply: ~6 % of the phrases stop it. The timer keeps
+      0.5. On «стоп» the device now falls silent itself instead of playing the 0.6 s it has buffered. It listens 1 s into
+      the reply instead of 2. Tune without flashing: number «Stop word cutoff while speaking». Confirm by voice.
+      A lone «стоп» in the transcript ends the session at once (the model's «Пока» took 4.5 s).
+      Ruled out: keeping the model on for the whole session (~55 false stops per hour of Russian speech), Vosk small-ru
+      on the Pi (grammar mode hears «стоп» everywhere, free mode never).
+- [x] What Home Assistant says through the speaker by itself (Hermes' answers, reminders) left the LED ring dark and could not
+      be stopped by «стоп» (2026-12-22): the firmware switched both on only from the events of a bridge session. Now every HTTP
+      announcement does it (`media_player.on_announcement`); «стоп» leaves `[message]: Stopped by voice` in HA's log.
+      Hermes' own voice is not taken for «стоп» (at most 0.004 on four recorded messages, the cutoff is 0.07).
+      56 messages in 10 days: median 7 s, the longest 72 s. Confirmed by voice 2026-12-22: a long tale of Hermes stopped 6 s
+      in, while still downloading; silent 0.16 s later, no crash
+- [ ] The first reply after a restart of the device can stop itself (seen once, 2026-12-22 11:53 UTC, «Передала Гермесу!», score
+      0.068 with the cutoff at 0.067): the echo canceller has not adapted yet (docs/hardware.md). 58 equally loud replies in
+      the older recordings gave one stop at most. If it repeats: a higher cutoff for the first seconds of speech after a boot
+- [x] Cause of the device crash on a media_player STOP found: ESP-IDF's pthread_join() takes any task notification for the
+      end of the thread, and ESPHome wakes its main loop with the same one on every API packet, so the reader was deleted in
+      the middle of select() (esphome#20125). A long message is still downloading while it plays, so «стоп», the centre
+      button or the next message would hit it. The fix of ESPHome 2026.10 (#20326) is backported in
+      `sun-wakeword/firmware/patches/`, applied by `make build`. Flashed 2026-12-22 and tested with silent streams stopped while
+      still downloading, API packets arriving meanwhile: the old firmware crashed on the first stop, the new one took 31
+      in 50 s
+- [x] Would «стоп» be heard better with less XMOS processing (AEC only, without noise suppression)? No: the same «стоп» mixed
+      into the echo left by each stage is caught 84 % (NS), 75 % (AEC), 84 % (IC) of the time at cutoff 0.1, and NS is the
+      best for a quiet one. Without AEC nothing is heard. The stages stay as they were; the switch stays for tests
+      (`custom_components/rtbridge/stop_test.py`)
+- [ ] «Солнце моё» over a loud reply is caught rarely (2 % on NS, 12 % on IC at the working cutoff; its clips mixed into the
+      echo). Add the recorded echo to the training data at the next retraining
+- [ ] Our own «стоп» model, trained on «стоп» mixed with the speaker's echo (only if the lower cutoff is not enough)
+- [x] Firmware YAML in git was older than the one on the device (mic start 800 ms after the chime, live: 100 ms)
 - [ ] Tune first-response latency (semantic VAD eagerness), persona, wolt as a tool
 - [ ] Fallback to HA when rtbridge is down (patched fw keeps no fallback pointer — HA gets the
       device back only on its next reconnect)
