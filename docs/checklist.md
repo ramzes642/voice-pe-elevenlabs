@@ -159,16 +159,23 @@ Goal: «солнце моё» → live full-duplex conversation through the ко
       and dropped instead of cancelled too late; the echo is removed from the model's context.
       `tests/test_transcript.py`, `tests/test_openai_rt.py` + a replay against a fake server. Confirm by voice.
       Cost: one or two words said over the speaker are ignored unless they are a command («стоп», «выключи…»)
-- [~] «Стоп» while the speaker is talking (2026-12-22 01:09 UTC: not heard). The built-in `stop` model knows the Russian
-      word (0.97-0.99 in silence, cutoff 0.5), but over the speaker's own voice it catches 39 % at best (real «стоп» mixed
-      into 42 s of recorded replies). It now listens 1 s into the reply instead of 2 (flashed 2026-12-22);
-      a lone «стоп» in the transcript ends the session at once (the model's «Пока» took 4.5 s).
+- [~] «Стоп» while the speaker is talking (2026-12-22 01:09 UTC: not heard). Measured with `make stop-test` at full volume,
+      ten «стоп» per channel: the built-in `stop` model scores them 0.03-0.74 over the speaker's voice (0.97-0.99 in
+      silence), so its cutoff of 0.5 caught 3 of 10. The speaker's own voice scores ~0, so the cutoff during a reply is now
+      0.07 (flashed 2026-12-22): 9 of 10 on the same recording. On 273 recorded replies (13.5 min) that gives three stops: the user's «стоп»,
+      the user's «Солнце!» and one false. Somebody else talking over a reply: ~6 % of the phrases stop it. The timer keeps
+      0.5. On «стоп» the device now falls silent itself instead of playing the 0.6 s it has buffered. It listens 1 s into
+      the reply instead of 2. Tune without flashing: number «Stop word cutoff while speaking». Confirm by voice.
+      A lone «стоп» in the transcript ends the session at once (the model's «Пока» took 4.5 s).
       Ruled out: keeping the model on for the whole session (~55 false stops per hour of Russian speech), Vosk small-ru
       on the Pi (grammar mode hears «стоп» everywhere, free mode never).
-- [~] Would «стоп» be heard better with less XMOS processing (AEC only, without noise suppression)? The firmware can now
-      switch the stage of each channel, and `make stop-test` arms two one-minute runs that record «стоп» over the speaker's
-      voice: AEC against NS, raw against IC (`custom_components/rtbridge/stop_test.py`). Next: do the runs, score them
-- [ ] Our own «стоп» model, trained on «стоп» mixed with the speaker's echo (if the above does not help)
+- [x] Would «стоп» be heard better with less XMOS processing (AEC only, without noise suppression)? No: the same «стоп» mixed
+      into the echo left by each stage is caught 84 % (NS), 75 % (AEC), 84 % (IC) of the time at cutoff 0.1, and NS is the
+      best for a quiet one. Without AEC nothing is heard. The stages stay as they were; the switch stays for tests
+      (`custom_components/rtbridge/stop_test.py`)
+- [ ] «Солнце моё» over a loud reply is caught rarely (2 % on NS, 12 % on IC at the working cutoff; its clips mixed into the
+      echo). Add the recorded echo to the training data at the next retraining
+- [ ] Our own «стоп» model, trained on «стоп» mixed with the speaker's echo (only if the lower cutoff is not enough)
 - [x] Firmware YAML in git was older than the one on the device (mic start 800 ms after the chime, live: 100 ms)
 - [ ] Tune first-response latency (semantic VAD eagerness), persona, wolt as a tool
 - [ ] Fallback to HA when rtbridge is down (patched fw keeps no fallback pointer — HA gets the

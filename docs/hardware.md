@@ -24,6 +24,8 @@ PIPELINE_STAGE_NONE=0  AEC=1  IC=2 (interference cancel)  NS=3 (noise suppress) 
 - The XMOS always computes all of them; the setting only picks which output is sent over I2S, so switching is instant.
   Our firmware exposes it as two selects, «Mic channel 0/1 stage» (disabled in HA by default; the defaults are
   restored by the bridge when it connects and by a reboot).
+- Measured at full volume: AEC takes the speaker's own voice down about 9 times (100 ms rms 81 → 10, after NS 6). What is
+  left is still intelligible speech, but the wake and stop models score it ~0.
 
 ## Audio I/O (`home-assistant-voice.yaml`)
 - **Microphone** `i2s_mics`: I2S input, **16 kHz, stereo, 32-bit**, continuous capture.
