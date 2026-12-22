@@ -160,16 +160,23 @@ Goal: «солнце моё» → live full-duplex conversation through the ко
       and dropped instead of cancelled too late; the echo is removed from the model's context.
       `tests/test_transcript.py`, `tests/test_openai_rt.py` + a replay against a fake server. Confirm by voice.
       Cost: one or two words said over the speaker are ignored unless they are a command («стоп», «выключи…»)
-- [~] «Стоп» while the speaker is talking (2026-12-22 01:09 UTC: not heard). Measured with `make stop-test` at full volume,
+- [x] «Стоп» while the speaker is talking (2026-12-22 01:09 UTC: not heard). Measured with `make stop-test` at full volume,
       ten «стоп» per channel: the built-in `stop` model scores them 0.03-0.74 over the speaker's voice (0.97-0.99 in
       silence), so its cutoff of 0.5 caught 3 of 10. The speaker's own voice scores ~0, so the cutoff during a reply is now
       0.07 (flashed 2026-12-22): 9 of 10 on the same recording. On 273 recorded replies (13.5 min) that gives three stops: the user's «стоп»,
       the user's «Солнце!» and one false. Somebody else talking over a reply: ~6 % of the phrases stop it. The timer keeps
       0.5. On «стоп» the device now falls silent itself instead of playing the 0.6 s it has buffered. It listens 1 s into
-      the reply instead of 2. Tune without flashing: number «Stop word cutoff while speaking». Confirm by voice.
+      the reply instead of 2. Tune without flashing: number «Stop word cutoff while speaking».
+      Confirmed by voice 2026-12-22 (12:02 UTC, 2.7 s into a reply).
       A lone «стоп» in the transcript ends the session at once (the model's «Пока» took 4.5 s).
       Ruled out: keeping the model on for the whole session (~55 false stops per hour of Russian speech), Vosk small-ru
       on the Pi (grammar mode hears «стоп» everywhere, free mode never).
+- [~] A reply that had been generated in full could not be cut by the bridge (`Stream.close(discard=True)` did nothing once the
+      stream was closed), and a long one is complete seconds before its end. The firmware covered it by stopping the player 1.5 s
+      after its own «стоп», but a «стоп» caught only by the transcript let the reply run on. Fixed, `tests/test_http.py`;
+      not deployed yet
+- [ ] Talking over a reply cuts it only while it is still being generated, so in its first seconds; later only «стоп» does.
+      Extending it would also let an echo cut replies: measure how often the VAD fires on our own voice first
 - [x] What Home Assistant says through the speaker by itself (Hermes' answers, reminders) left the LED ring dark and could not
       be stopped by «стоп» (2026-12-22): the firmware switched both on only from the events of a bridge session. Now every HTTP
       announcement does it (`media_player.on_announcement`); «стоп» leaves `[message]: Stopped by voice` in HA's log.
