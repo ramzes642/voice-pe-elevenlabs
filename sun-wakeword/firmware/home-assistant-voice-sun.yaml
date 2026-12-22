@@ -1486,7 +1486,8 @@ script:
             media_player.is_announcing:
               id: external_media_player
           timeout: 5s
-      - delay: 1s
+      # rtbridge: no extra second here. A freshly enabled model ignores its first second anyway, and with the
+      # stock delay «стоп» was only heard 2 s into the reply, when a short one is almost over.
       # Enable stop wake word
       - if:
           condition:

@@ -8,6 +8,7 @@ SPEECH, ECHO, FRAGMENT, EMPTY = "speech", "echo", "fragment", "empty"
 _ECHO_WORDS = {"готов", "ок", "да", "хорош"}
 # Short things worth interrupting the speaker for (its own words are caught as echo before this).
 _COMMAND = re.compile(r"включ|выключ|останов|\bстоп|хватит|замолч|громче|тише")
+_STOP = {"стоп", "stop", "хватит", "замолчи", "отбой"}
 _ANSWER = re.compile(r"\W*(да|нет|ага|давай|не надо)\b")
 
 
@@ -18,6 +19,12 @@ def _words(x: str) -> set[str]:
 
 def word_count(text: str) -> int:
     return len(re.findall(r"[^\W\d_]{2,}", text))
+
+
+def is_stop(text: str) -> bool:
+    """Nothing but «стоп»: end at once instead of asking the model (its «Пока» took 4.5 s)."""
+    words = re.findall(r"\w+", text.lower())
+    return bool(words) and all(w in _STOP for w in words)
 
 
 def _similar(text: str, agent_text: str) -> bool:

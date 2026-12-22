@@ -44,6 +44,12 @@ class ClassifyTest(unittest.TestCase):
         self.check(t.SPEECH, "Нет, я спрашивал какая погода завтра", weather, True, True)
         self.check(t.SPEECH, "Да.", "Отметить как сделанное?", True, True)
 
+    def test_stop_word(self):
+        for text in ("Стоп!", "Стоп! Стоп!", "Хватит."):
+            self.assertTrue(t.is_stop(text), text)
+        for text in ("", "Стоп музыка", "Выключи свет", "Не стоп"):
+            self.assertFalse(t.is_stop(text), text)
+
     def test_same_words_after_playback_are_a_person(self):
         self.check(t.SPEECH, "А я тоже на связи, привет", "Отлично, я тоже на связи.", True)
 

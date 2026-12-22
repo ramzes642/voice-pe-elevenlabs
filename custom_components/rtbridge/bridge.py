@@ -33,7 +33,7 @@ from .hermes import (DELIVERED, FAILED, REPORT_BUDGET, REPORT_DELAYS, VOICE_BUDG
                      deliver)
 from .http import Stream, new_stream
 from .openai_rt import RealtimeSession
-from .transcript import ECHO, EMPTY, FRAGMENT, classify, word_count
+from .transcript import ECHO, EMPTY, FRAGMENT, classify, is_stop, word_count
 from .wake_clip import WakeClip, guess, save as save_wake_clip
 
 log = logging.getLogger(__name__)
@@ -386,6 +386,7 @@ class Session:
         self.did_action = False           # a tool other than end_conversation ran (the user really talked to us)
         self.utterances: dict[str, Utterance] = {}   # by OpenAI item id
         self.utterance: Utterance | None = None      # the latest one
+        self._stop_task: asyncio.Task | None = None  # not in _tasks: end() cancels those
         self.held_reply: list[bytes] = []            # its answer, while it may still turn out to be an echo
         self.agc_env = 8000.0            # ch0 (XMOS AGC) speech sits around 0.25-0.9 FS; start near x2
         self.agc_gain = self.b.mic_gain
@@ -846,6 +847,9 @@ class Session:
                          else "short fragment during playback ignored: %r", t)
                 self.user_text.pop()
                 drop_reply(item_id, forget=True)
+                return
+            if kind != EMPTY and is_stop(t):
+                self._stop_task = asyncio.get_running_loop().create_task(self.end("stop word"))
                 return
             if kind != EMPTY:
                 if u is self.utterance:
