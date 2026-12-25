@@ -45,10 +45,39 @@ class ClassifyTest(unittest.TestCase):
         self.check(t.SPEECH, "Да.", "Отметить как сделанное?", True, True)
 
     def test_stop_word(self):
-        for text in ("Стоп!", "Стоп! Стоп!", "Хватит."):
+        for text in ("Стоп!", "Стоп! Стоп!", "Хватит.", "Солнце моё, стоп.", "Ну всё, хватит", "Да отстань уже!"):
             self.assertTrue(t.is_stop(text), text)
-        for text in ("", "Стоп музыка", "Выключи свет", "Не стоп"):
+        for text in ("", "Стоп музыка", "Выключи свет", "Не стоп", "Ну всё", "Мне хватит", "Солнце моё"):
             self.assertFalse(t.is_stop(text), text)
+
+    def test_stop_word_in_the_feed(self):
+        def said(*words, dur=2.0):
+            return t.stop_in([list(w) for w in words], dur)
+        self.assertEqual(said(("стоп", 1.32, 1.56)), "стоп")
+        self.assertEqual(said(("скажи", 0.3, 0.6), ("стоп", 0.92, 1.2)), "стоп")
+        self.assertEqual(said(("учие", 0.36, 0.8), ("стоп", 0.92, 1.16), ("слово", 1.32, 1.9)), "стоп")
+        self.assertEqual(said(("этот", 0.1, 0.3), ("фильм", 0.4, 0.6), ("да", 0.7, 0.8), ("стоп", 1.0, 1.3)), "стоп")
+        self.assertEqual(said(("тстоп", 0.4, 0.88)), "стоп")          # through somebody else's voice
+        self.assertEqual(said(("стопсто", 1.2, 1.7)), "стоп")         # said twice in a row
+        self.assertEqual(said(("да", 0.2, 0.3), ("отстань", 0.4, 0.9), ("от", 1.0, 1.1), ("меня", 1.2, 1.5)), "отстань")
+
+    def test_not_a_stop_word(self):
+        def said(*words, dur=2.0):
+            return t.stop_in([list(w) for w in words], dur)
+        self.assertIsNone(said())
+        self.assertIsNone(said(("стоп", 1.64, 1.92)))                 # may go on: «стопка»
+        self.assertIsNone(said(("стоп", 0.04, 0.32)))                 # may have begun earlier: «автостоп»
+        self.assertIsNone(said(("простоп", 0.3, 0.8), ("озвони", 0.9, 1.3)))
+        self.assertIsNone(said(("просто", 0.3, 0.7), ("сто", 0.8, 1.0), ("п", 1.1, 1.14)))
+        self.assertIsNone(said(("стоп", 0.4, 0.7), ("музыка", 0.8, 1.2)))
+        self.assertIsNone(said(("музыку", 0.2, 0.6), ("стоп", 0.8, 1.2)))
+        self.assertIsNone(said(("мне", 0.4, 0.5), ("хватит", 0.6, 1.0)))
+
+    def test_words_that_mean_stop_only_alone(self):
+        self.assertEqual(t.stop_in([["хватит", 0.8, 1.2]], 2.0), "хватит")
+        self.assertEqual(t.stop_in([["ну", 0.5, 0.6], ["хватит", 0.8, 1.2], ["уже", 1.3, 1.45]], 2.0), "хватит")
+        self.assertIsNone(t.stop_in([["хватит", 1.2, 1.7]], 2.0))     # «… ли нам молока» may follow
+        self.assertIsNone(t.stop_in([["хватит", 0.1, 0.5]], 2.0))     # «мне этого …» may have been before
 
     def test_same_words_after_playback_are_a_person(self):
         self.check(t.SPEECH, "А я тоже на связи, привет", "Отлично, я тоже на связи.", True)

@@ -50,6 +50,7 @@ class RealtimeSession:
         self._response_id = ""              # the last response, and whether we asked for it ourselves
         self.response_own = False          # (after a tool call) or the server made it for an utterance
         self._own_requested = 0
+        self.saying = ""                    # the text of that response so far
         self._response_after = ""           # the utterance that response came after
         self._dropped: set[str] = set()     # responses whose audio, text and tool calls are ignored
         self._drop_next = False
@@ -182,6 +183,7 @@ class RealtimeSession:
                     self.speech_stopped_at = None
                     self._response_id = ev.get("response", {}).get("id") or ""
                     self._response_after = self._speech_item
+                    self.saying = ""
                     self.response_own = self._own_requested > 0
                     if self.response_own:
                         self._own_requested -= 1
@@ -213,6 +215,8 @@ class RealtimeSession:
                     self.speech_stopped_at = time.monotonic()
                     self.last_activity = time.monotonic()
                     self.in_speech = False
+                elif t == "response.output_audio_transcript.delta":
+                    self.saying += ev.get("delta") or ""
                 elif t == "response.output_audio_transcript.done":
                     if self.on_agent_transcript:
                         self.on_agent_transcript(ev.get("transcript", ""))

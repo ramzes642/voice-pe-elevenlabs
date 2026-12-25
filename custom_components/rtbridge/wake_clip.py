@@ -1,11 +1,12 @@
 """The audio that made the wake word fire, sent by the patched firmware next to the live stream.
 
-Saved to <config>/wake_clips/ for retraining the wake word model on false wakes (see
-sun-wakeword/README.md). No Home Assistant imports: unit-tested on the laptop.
+It is checked at once (ears.py: was it «солнце моё» at all?) and saved to <config>/wake_clips/ for retraining the wake
+word model on false wakes (see sun-wakeword/README.md). No Home Assistant imports: unit-tested on the laptop.
 
-Wire format (firmware: VoiceAssistant::send_wake_chunk_): VoiceAssistantAudio with
+Wire format (firmware: VoiceAssistant::send_wake_chunks_): VoiceAssistantAudio with
 data = "WAKE" + u16 index + u16 count, data2 = 32 ms of 16 kHz s16le mono — exactly what the model
 hears (channel 1, gain 4). Live chunks are 1024 bytes long, so the 8-byte header is unambiguous.
+The last 1.5 s come first, then the beginning.
 """
 from __future__ import annotations
 
@@ -44,10 +45,24 @@ class WakeClip:
             return None
         return b"".join(self._chunks[i] for i in range(self.count))
 
+    def tail(self, sec: float) -> bytes | None:
+        """The last `sec` seconds as soon as they are here: the firmware sends the end of the clip first."""
+        size, out = int(sec * RATE) * 2, b""
+        for i in range(self.count - 1, -1, -1):
+            if i not in self._chunks:
+                return None
+            out = self._chunks[i] + out
+            if len(out) >= size:
+                return out[-size:]
+        return None
 
-def guess(did_action: bool, maybe_false: bool, reason: str) -> str:
-    if did_action:
+
+def guess(did_action: bool, maybe_false: bool, reason: str, confirmed: bool | None = None) -> str:
+    """`confirmed`: what the recogniser on the Pi said about the clip (ears.py), None if it was not asked."""
+    if did_action or confirmed:
         return LIKELY_TRUE
+    if confirmed is False:
+        return LIKELY_FALSE
     return LIKELY_FALSE if maybe_false or reason == "no voice" else UNSURE
 
 
