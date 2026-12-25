@@ -153,7 +153,7 @@ Goal: «солнце моё» → live full-duplex conversation through the ко
 - [~] Record what made the wake word fire, to retrain the model on false wakes: firmware keeps the last 2.56 s
       and sends it to the bridge → `wake_clips/` on the Pi → `sun-wakeword/scripts/wake_clips.py`
       (pull / review / score) → `prepare_wake_clips.py` (sun-wakeword/README.md 5.1). Flashed and
-      confirmed live 2026-12-22 (2 of 2 wakes saved whole, the model scores them 1.0 offline). By 2026-12-25: 17 real, 5 false.
+      confirmed live 2026-12-22 (2 of 2 wakes saved whole, the model scores them 1.0 offline). By 2026-12-25: 22 real, 5 false.
       Next: collect 30-50 false wakes, retrain (also with more ordinary Russian speech: 15 false wakes in 4.4 h of it)
 - [~] The speaker talked to its own echo for 30 s after «Готово» (2026-12-22 00:57 UTC). Echo is now judged by when
       the speech BEGAN (over our playback), not by when its transcript arrived, and tolerates misheard words; the
@@ -185,11 +185,11 @@ Goal: «солнце моё» → live full-duplex conversation through the ко
       Now a Russian recogniser on the Pi (GigaAM v3 CTC int8 in the speaker-id container, `speaker_id/hear.py`, 0.17 s for 2 s of sound) checks
       what fired the wake word before the TV is paused and before anything goes to OpenAI, and listens for «стоп» all through the
       conversation (`ears.py`, `transcript.stop_in`). The firmware sends the end of the wake clip first: the verdict takes 0.6 s instead of 1.6.
-      Measured: of the 22 saved clips all 17 real ones pass and 4 of 5 false ones do not; real ones with a TV 15 / 10 / 5 / 0 dB below the voice pass
+      Measured: of the 27 saved clips all 22 real ones pass and 4 of 5 false ones do not; real ones with a TV 15 / 10 / 5 / 0 dB below the voice pass
       in 100 / 100 / 91 / 63 %; 0 of 38 false wakes provoked with recorded speech pass. «Стоп»: 20 of 20 in the public far-field set (Golos),
       no false one in its 1852 other phrases (1.7 h) nor in 78 min of our own recordings; the conversation of 173 s would have ended after 4; over the
       speaker's own voice 6-8 of 10, next to the 9 of 10 the device catches itself. `tests/test_ears.py`, `tests/test_session.py`, `tests/test_hear.py`.
-      To do: deploy (`make speaker-deploy ha-deploy ha-reload`, `make flash`), confirm by voice
+      Deployed and flashed 2026-12-25 22:47 UTC. To do: confirm by voice
 - [ ] The limit of the wake check (`WAKE_COST` = 15) rests on five false wakes of our own: look at `cost` in the saved clips again when there are 30
 - [ ] End the conversation when somebody resumes the film with the remote (2026-12-25: the speaker went on over it for two minutes)
 - [x] A reply cut by its own voice (2026-12-23 22:17 UTC, «…но всё равно», score 0.088 at the cutoff of 0.07). Three such stops in 273 recorded replies at
