@@ -31,6 +31,7 @@ docs/
 bridge/                    el_bridge: ElevenLabs Phase-1 probe (HA integration not started)
 rtbridge/                  standalone realtime bridge on the Pi: Voice PE ⇄ OpenAI Realtime (systemd)
 custom_components/rtbridge/ the same bridge as a HA custom integration (config flow, HA commands as a tool)
+speaker_id/                container on the Pi: whose voice it is, was it really «солнце моё», did somebody say «стоп»
 hwtest/                    laptop-side acoustic tests of the real device (ping_pong.py, dialog.py)
 sun-wakeword/              «солнце моё» wake word: training + firmware YAML + patched components
 Makefile                   make flash / make bridge-deploy / make test

@@ -1,5 +1,7 @@
-"""speaker-id: who is talking to «Солнце моё». Runs on the Pi next to Home Assistant (127.0.0.1:10410).
+"""speaker-id: who is talking to «Солнце моё», and what was said. Runs on the Pi next to Home Assistant (127.0.0.1:10410).
 
+POST /hear[?phrase=…&phrase=…]   body = PCM16LE 16 kHz mono  → {"text", "words": [[word, start, end]…], "cost": {phrase: nats}, …}
+                          see hear.py; the bridge asks here whether it was really «солнце моё» and whether somebody said «стоп»
 POST /identify            body = PCM16LE 16 kHz mono  → {"speaker", "name", "score", "status", "scores", "dur"}
 POST /enroll?name=tanya[&display=Таня][&role=trusted]  body = PCM16LE  → adds a voice sample
 POST /role?name=petya&role=guest   roles: admin (Roman) / trusted (Tanya) / guest (household, friends) / pending (unconfirmed)
@@ -17,7 +19,10 @@ from urllib.parse import parse_qs, urlparse
 import numpy as np
 import sherpa_onnx
 
+import hear
+
 MODEL = os.environ.get("SPK_MODEL", "/models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx")
+HEAR_MODEL = os.environ.get("SPK_HEAR_MODEL", "/models/gigaam-v3-ctc/model.int8.onnx")
 DATA = os.environ.get("SPK_DATA", "/data/voices.json")
 RECS = os.environ.get("SPK_RECS", "/recs")
 KNOWN = float(os.environ.get("SPK_KNOWN", "0.45"))
@@ -27,6 +32,7 @@ AUTO_MAX = int(os.environ.get("SPK_AUTO_MAX", "40"))
 
 ex = sherpa_onnx.SpeakerEmbeddingExtractor(sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=MODEL, num_threads=2))
 lock = threading.Lock()
+hearing = hear.load(HEAR_MODEL)
 voices: dict = json.load(open(DATA)) if os.path.exists(DATA) else {}
 
 
@@ -110,7 +116,7 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path)
         if u.path == "/health":
-            return self._out(200, {"ok": True, "voices": list(voices)})
+            return self._out(200, {"ok": True, "voices": list(voices), "hears": hearing is not None})
         if u.path == "/voices":
             return self._out(200, {k: {"display": p["display"], "role": p.get("role", "guest"),
                                        "samples": len(p["embs"]), "src": p["src"][-5:]}
@@ -134,6 +140,10 @@ class H(BaseHTTPRequestHandler):
         u = urlparse(self.path); q = parse_qs(u.query)
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         try:
+            if u.path == "/hear":
+                if hearing is None:
+                    return self._out(503, {"error": f"no speech model at {HEAR_MODEL}"})
+                return self._out(200, hearing.hear(pcm(body), q.get("phrase", [])))
             if u.path == "/identify":
                 return self._out(200, identify(pcm(body)))
             if u.path == "/enroll":
@@ -158,5 +168,6 @@ class H(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    print(f"speaker-id on 127.0.0.1:10410, voices: {list(voices)}", flush=True)
-    ThreadingHTTPServer(("127.0.0.1", int(os.environ.get("SPK_PORT", "10410"))), H).serve_forever()
+    port = int(os.environ.get("SPK_PORT", "10410"))
+    print(f"speaker-id on 127.0.0.1:{port}, voices: {list(voices)}, hears words: {hearing is not None}", flush=True)
+    ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()

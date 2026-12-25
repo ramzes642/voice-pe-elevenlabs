@@ -26,7 +26,7 @@ DOCKER_RUN  := sudo docker run --rm --network host -v $(RPI_DIR):/config -v $(RP
 DOCKER      := $(DOCKER_RUN) $(ESPHOME_IMG)
 OUT         := $(FW_DIR)/v$(V)
 
-.PHONY: help sync build upload flash artifacts flash-usb logs test clean-build bridge-deploy bridge-install bridge-restart bridge-stop bridge-logs bridge-loopback ha-deploy ha-reload stop-test ha-restart ha-logs
+.PHONY: help sync build upload flash artifacts flash-usb logs test clean-build bridge-deploy bridge-install bridge-restart bridge-stop bridge-logs bridge-loopback ha-deploy ha-reload stop-test ha-restart ha-logs speaker-deploy
 
 help:
 	@sed -n '2,12p' $(MAKEFILE_LIST)
@@ -133,3 +133,9 @@ ha-restart:
 
 ha-logs:
 	ssh $(RPI) 'sudo docker logs -f --tail 100 $(HA_CONTAINER) 2>&1 | grep -i rtbridge'
+
+# ---- speaker-id: whose voice it is and what was said (docker on the Pi, see speaker_id/README.md) ----------------
+## speaker-deploy: rebuild and swap the speaker-id container; voices stay, the old image is kept as speaker-id:previous
+speaker-deploy:
+	rsync -a --delete --exclude __pycache__ speaker_id/ $(RPI):/tmp/speaker_id/
+	ssh $(RPI) 'sudo sh /tmp/speaker_id/deploy.sh'
