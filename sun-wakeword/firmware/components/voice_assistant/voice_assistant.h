@@ -252,7 +252,7 @@ class VoiceAssistant : public Component {
   void signal_stop_();
   void start_playback_timeout_();
   void setup_wake_capture_();
-  void send_wake_chunk_();
+  void send_wake_chunks_();
   void release_wake_();
 
   std::unique_ptr<socket::Socket> socket_ = nullptr;

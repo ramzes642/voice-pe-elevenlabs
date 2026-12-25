@@ -7,8 +7,18 @@ SPEECH, ECHO, FRAGMENT, EMPTY = "speech", "echo", "fragment", "empty"
 # What the transcriber tends to hear in the tail of the speaker's own voice.
 _ECHO_WORDS = {"готов", "ок", "да", "хорош"}
 # Short things worth interrupting the speaker for (its own words are caught as echo before this).
-_COMMAND = re.compile(r"включ|выключ|останов|\bстоп|хватит|замолч|громче|тише")
-_STOP = {"стоп", "stop", "хватит", "замолчи", "отбой"}
+_COMMAND = re.compile(r"включ|выключ|останов|\bстоп|хватит|замолч|отстань|заткни|отвали|прекрат|перестань|громче|тише")
+# «Be quiet», whoever it is said to …
+_STOP = {"стоп", "stop", "отстань", "замолчи", "заткнись", "отвали"}
+# … and what means it only when nothing else is said («мне хватит», «перестань, Петя»)
+_STOP_ALONE = {"хватит", "прекрати", "перестань", "отбой"}
+_FILLER = {"солнце", "солнышко", "мое", "моя", "колонка", "ну", "все", "да", "нет", "эй", "так", "уже", "ладно", "тебе", "болтать",
+           "говорить", "спасибо", "пожалуйста"}
+# «Стоп музыка», «стоп-кадр»: a request or a phrase, not for the speaker to be quiet
+_NOT_US = re.compile(r"музык|песн|трек|плеер|фильм|кино|мульт|видео|телев|телек|ютуб|таймер|будильник|пылесос|полив|"
+                     r"кадр|кран|лист|лосс|сигнал")
+# «Стоп» as the recogniser on the Pi hears it through other voices or said twice in a row: «тстоп», «стопсто»; not «просто п…»
+_STOP_SLURRED = re.compile(r"\w{0,8}?(?<!про)(?<!авто)(?<!нон)стоп(стоп)*(ст?о?)?")
 _ANSWER = re.compile(r"\W*(да|нет|ага|давай|не надо)\b")
 
 
@@ -21,10 +31,37 @@ def word_count(text: str) -> int:
     return len(re.findall(r"[^\W\d_]{2,}", text))
 
 
+def _spoken(text: str) -> list[str]:
+    return re.findall(r"\w+", text.lower().replace("ё", "е"))
+
+
 def is_stop(text: str) -> bool:
     """Nothing but «стоп»: end at once instead of asking the model (its «Пока» took 4.5 s)."""
-    words = re.findall(r"\w+", text.lower())
-    return bool(words) and all(w in _STOP for w in words)
+    words = set(_spoken(text))
+    return bool(words & (_STOP | _STOP_ALONE)) and words <= _STOP | _STOP_ALONE | _FILLER
+
+
+def stop_in(words: list, dur: float) -> str | None:
+    """The word by which somebody told the speaker to stop during the last `dur` seconds, whatever else was said around it.
+    `words`: [word, start, end] from the recogniser on the Pi (ears.py). The window slides over the feed, so a word at its edge
+    may be a piece of a longer one («стоп…ка»): the next window will tell."""
+    said = [w for w, _, _ in words]
+    alone = set(said) <= _STOP | _STOP_ALONE | _FILLER
+    for i, (w, start, end) in enumerate(words):
+        if any(_NOT_US.match(n) for n in said[max(0, i - 1):i + 2]):
+            continue
+        silence = float("inf") if i + 1 < len(words) else dur - end
+        if _STOP_SLURRED.fullmatch(w):
+            w = "стоп"
+        if w in _STOP and start >= 0.1 and silence >= 0.2:
+            return w
+        if w in _STOP_ALONE and alone and words[0][1] >= 0.3 and dur - words[-1][2] >= 0.5:
+            return w
+    return None
+
+
+def says(text: str, word: str) -> bool:
+    return word in _spoken(text)
 
 
 def _similar(text: str, agent_text: str) -> bool:

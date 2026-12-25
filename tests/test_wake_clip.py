@@ -37,6 +37,19 @@ class WakeClipTest(unittest.TestCase):
         self.assertEqual(wake_clip.guess(False, False, "no voice"), "false")
         self.assertEqual(wake_clip.guess(False, True, "idle"), "false")
         self.assertEqual(wake_clip.guess(False, False, "idle"), "unsure")
+        self.assertEqual(wake_clip.guess(False, True, "no voice", confirmed=True), "true")
+        self.assertEqual(wake_clip.guess(False, False, "false wake", confirmed=False), "false")
+        self.assertEqual(wake_clip.guess(True, False, "false wake", confirmed=False), "true")
+
+    def test_tail_comes_first(self):
+        c = wake_clip.WakeClip()                                       # 80 chunks of 32 ms, the last 47 first
+        self.assertIsNone(c.tail(1.5))
+        for n, i in enumerate([*range(33, 80), *range(33)]):
+            self.assertEqual(c.tail(1.5) is None, n < 47)
+            c.add(header(i, 80), bytes([i]) * 1024)
+        self.assertEqual(c.tail(1.5), c.pcm[-48000:])
+        self.assertEqual(c.tail(2.0), c.pcm[-64000:])
+        self.assertIsNone(c.tail(3.0))
 
     def test_save_and_retention(self):
         with tempfile.TemporaryDirectory() as d:

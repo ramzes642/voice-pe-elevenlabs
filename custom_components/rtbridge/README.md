@@ -44,6 +44,18 @@ view. Code that does not import is ignored (the previous version keeps running, 
 speaker read for a minute while you say «стоп» after every number; both mic channels are recorded, each with its own
 stage of the XMOS processing, into `<config>/stop_test/`. Details in `stop_test.py`.
 
+**Was it «солнце моё»?** The wake word model also fires on films and on people talking to each other. The device sends what fired it,
+and the recogniser on the Pi (`speaker_id/`, `ears.py`) reads it before anything else happens: 0.6 s after the wake the bridge either
+fires `rtbridge_session` `listening` (the automations pause the TV on it) or ends the session as a `false wake`; until then nothing goes
+to OpenAI. The same wake word again within 10 s after a refusal is taken as real. HA's log shows the verdict:
+`wake word: 'сколько это стоит', 22.0 from «солнце моё»` (the limit is `WAKE_COST` = 15).
+
+**«Стоп»** is listened for in three places: by the device while it speaks itself, by the recogniser on the Pi all through the
+conversation, whoever else is talking (`transcript.stop_in`), and in OpenAI's transcript. «Стоп», «отстань», «замолчи», «заткнись»,
+«отвали» count anywhere in a phrase, «хватит», «прекрати», «перестань», «отбой» only on their own; «стоп музыка» goes to the model.
+
+Without the `speaker-id` container, or with one that has no speech model, every wake counts as real and «стоп» works the other two ways.
+
 Session start: the first 1.3 s of the mic feed are held back; the wake chime is located in them
 with a spectral template (`chime.py` + `wake_chime.wav`, must match the chime the firmware plays)
 and everything up to its end is zeroed, then the feed is sent. The bridge never sends a media_player STOP (it crashed the
@@ -71,11 +83,12 @@ built-in agent this is fully local and instant (intents over exposed entities, a
 with hermes you get the agentic brain (MCP tools, wolt, …) at the cost of its latency. The
 conversation_id is kept for the session so follow-ups («а теперь выключи») work.
 
-Session ends on: the model's `end_conversation(quote)` (quote must appear in the transcript),
-the wake word or «stop» said to the device, idle timeout, max length.
+Session ends on: «стоп», the model's `end_conversation(quote)` (a farewell must appear in the transcript, a bare «стоп» need not),
+the wake word said again, the button, idle timeout, max length.
 
 ## Files
 
 `__init__.py` setup/unload · `config_flow.py` UI flows · `bridge.py` sessions + tools ·
 `device.py` ESPHome native-API voice-assistant server · `http.py` chunked WAV view ·
-`openai_rt.py` Realtime WS on aiohttp · `stop_test.py` recording test for «стоп» · `const.py` defaults
+`openai_rt.py` Realtime WS on aiohttp · `ears.py` questions to the recogniser on the Pi · `transcript.py` echo, noise and
+«стоп» · `wake_clip.py` the audio that fired the wake word · `chime.py` finds the wake chime in the feed · `hermes.py` hand-off · `stop_test.py` recording test for «стоп» · `const.py` defaults

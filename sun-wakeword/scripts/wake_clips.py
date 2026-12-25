@@ -67,7 +67,7 @@ function show(){
   $("left").textContent="Осталось: "+left;
   $("b").hidden=$("a").hidden=!c;
   if(!c){$("meta").textContent="Всё размечено.";return}
-  $("meta").textContent=c.name+"\\nПо ходу разговора: "+(GUESS[c.guess]||"—")+
+  $("meta").textContent=c.name+"\\nДогадка моста: "+(GUESS[c.guess]||"—")+(c.heard?"\\nРаспознаватель услышал: "+c.heard:"")+
     (c.user.length?"\\nПотом сказали: "+c.user.join(" / "):"")+(c.answer?"\\nВаш ответ: "+c.answer:"");
   $("a").src="/clip/"+c.name+".wav";$("a").play().catch(()=>{});
 }
@@ -90,7 +90,7 @@ def clip_info(path: Path) -> dict:
         meta = json.loads(path.with_suffix(".json").read_text())
     except (OSError, ValueError):
         meta = {}
-    return {"name": path.stem, "guess": meta.get("guess"), "user": meta.get("user") or [], "answer": None}
+    return {"name": path.stem, "guess": meta.get("guess"), "heard": meta.get("heard"), "user": meta.get("user") or [], "answer": None}
 
 
 def audible(path: Path) -> bytes:

@@ -8,6 +8,7 @@ import os
 import re
 import time
 from dataclasses import dataclass
+from functools import partial
 
 import aiohttp
 import numpy as np
@@ -30,12 +31,13 @@ from .const import (DEFAULT_COMMAND_AGENT, DEFAULT_IDLE_TIMEOUT, DEFAULT_INSTRUC
                     OPT_HA_TOOL, OPT_IDLE_TIMEOUT, OPT_ECHO_GUARD, DEFAULT_ECHO_GUARD, DEFAULT_GREETING, OPT_TURN_STALL, DEFAULT_TURN_STALL, OPT_PLAYBACK_DUCK, DEFAULT_PLAYBACK_DUCK, OPT_START_MUTE, DEFAULT_START_MUTE, OPT_INSTRUCTIONS, OPT_LANGUAGE, OPT_MAX_SESSION, OPT_MIC_GAIN,
                     OPT_MODEL, OPT_VAD_EAGERNESS, OPT_VOICE, STREAM_PATH)
 from .device import VoicePE
+from .ears import WAKE_COST, StopEar, hear, wake_cost
 from .hermes import (DELIVERED, FAILED, REPORT_BUDGET, REPORT_DELAYS, VOICE_BUDGET, VOICE_DELAYS,
                      deliver)
 from .http import Stream, new_stream
 from .openai_rt import RealtimeSession
 from .stop_test import StopTest, arm as arm_stop_test, wants_test
-from .transcript import ECHO, EMPTY, FRAGMENT, classify, is_stop, word_count
+from .transcript import ECHO, EMPTY, FRAGMENT, classify, is_stop, says, stop_in, word_count
 from .wake_clip import WakeClip, guess, save as save_wake_clip
 
 log = logging.getLogger(__name__)
@@ -44,9 +46,9 @@ MIC_RATE, OAI_RATE = 16000, 24000
 TOOL_END = {
     "type": "function", "name": "end_conversation",
     "description": "Завершить голосовую сессию и перевести колонку в режим ожидания ключевого слова. "
-                   "Вызывай ТОЛЬКО если пользователь ЯВНО попрощался или попросил закончить («пока», «спасибо, всё», "
-                   "«хватит», «отбой», «замолчи»). Никогда не вызывай при пустой или неразборчивой реплике. "
-                   "Сначала коротко попрощайся.",
+                   "Вызывай ТОЛЬКО если пользователь ЯВНО попрощался («пока», «спасибо, всё») или попросил остановиться "
+                   "(«стоп», «хватит», «отстань», «отбой», «замолчи»). Никогда не вызывай при пустой или неразборчивой реплике. "
+                   "Попрощались — сначала коротко попрощайся; попросили остановиться — вызови сразу, не говоря ни слова.",
     "parameters": {"type": "object", "properties": {
         "quote": {"type": "string", "description": "дословные слова пользователя, которыми он попрощался"}},
         "required": ["quote"]},
@@ -343,6 +345,10 @@ REPLY_HOLD_S = 1.5      # max wait for the transcript before answering speech he
 ECHO_WAIT_S = 4.0       # max wait for the transcript of speech heard over the confirmation
 TRANSCRIPT_WAIT_S = 1.5  # speech just stopped: its transcript may still be on the way
 STRANGER_IDLE_S = 3.0    # silence limit when neither the voice nor any action says it is a real request
+WAKE_NAME = "Sun"       # «солнце моё» in the firmware: the only wake word the recogniser on the Pi can confirm
+WAKE_VERDICT_S = 2.5    # max s for that (0.6 usually, 1.9 with a firmware that sends the clip from its beginning)
+ANNOUNCE_S = 1.0        # … but the TV must not talk over a command for longer than this
+WAKE_REPEAT_S = 10.0    # the wake word again so soon after a refusal is a person: a film does not insist
 CHIME_FADE_S = 0.03   # fade the user's audio back in instead of a hard zero → speech edge
 
 
@@ -361,7 +367,12 @@ class Session:
         self.b = bridge
         self.id = conversation_id or f"s{int(time.time())}"
         self.wake_word = wake_word
-        self.wake_clip = WakeClip()       # what the wake word model heard, for retraining on false wakes
+        self.wake_clip = WakeClip()       # what the wake word model heard: to check it now, and for retraining on false wakes
+        self.wake_ok = False              # it was «солнце моё»; until then nothing is sent out and the TV plays on
+        self.wake_cost: float | None = None   # how far from it (see ears.py), None = not checked
+        self.wake_heard = ""              # what was said there
+        self.announced = False            # automations know about this conversation
+        self.ear = StopEar(bridge.hear, self._on_words)
         self.t0 = time.monotonic()
         self.ready_at = float("inf")      # when the OpenAI session became ready
         self.ending = False
@@ -406,6 +417,7 @@ class Session:
         self.b.dev.session_begin()
         self._tasks.append(asyncio.create_task(self._run_safe()))
         self._tasks.append(asyncio.create_task(self._watchdog()))
+        self._tasks.append(asyncio.create_task(self._check_wake()))
 
     async def _run_safe(self):
         try:
@@ -416,6 +428,58 @@ class Session:
             log.exception("session setup failed")
             self.b.dev.error("rtbridge", "session setup failed")
             await self.end("setup exception")
+
+    async def _check_wake(self):
+        """The wake word model also fires on ordinary speech (a film, people talking to each other), so what fired it is read
+        by the recogniser on the Pi before anything else happens: the TV is paused and OpenAI hears the room only after a real
+        «солнце моё». When the recogniser cannot tell (a button, no clip, no service), the wake counts as real."""
+        loop = asyncio.get_running_loop()
+        if self.wake_word == WAKE_NAME and loop.time() - self.b.refused_at < WAKE_REPEAT_S:
+            log.info("wake word again right after a refusal: taken as real")
+        elif self.wake_word == WAKE_NAME:
+            announce = loop.call_later(ANNOUNCE_S, self._announce)
+            try:
+                self.wake_cost, self.wake_heard = await asyncio.wait_for(wake_cost(self.b.hear, self.wake_clip), WAKE_VERDICT_S)
+                log.info("wake word: %r, %.1f from «солнце моё» (t=%.2fs)", self.wake_heard, self.wake_cost, time.monotonic() - self.t0)
+            except Exception as e:  # noqa: BLE001
+                log.info("wake word not checked: %s", str(e) or type(e).__name__)
+            announce.cancel()
+        if self.ending:
+            return
+        if self.wake_cost is None or self.wake_cost <= WAKE_COST:
+            self.wake_ok = True
+            self._announce()
+            return
+        self.b.refused_at = loop.time()
+        for _ in range(25):               # the beginning of the clip is still on its way, and a false wake is worth keeping
+            if self.wake_clip.pcm:
+                break
+            await asyncio.sleep(0.02)
+        await self.end("false wake")
+
+    def _announce(self):
+        """rtbridge bypasses the Assist pipeline, so assist_satellite never goes «listening»: publish our own event for
+        automations (pause the TV / music while the speaker listens)."""
+        if not self.announced and not self.ending:
+            self.announced = True
+            self.b.hass.bus.async_fire("rtbridge_session", {"state": "listening", "session": self.id,
+                                                            "wake_word": self.wake_word or ""})
+
+    def _on_words(self, words: list, dur: float):
+        """What the recogniser on the Pi heard in the last `dur` seconds of the feed. «Стоп» must work whoever else is talking,
+        and OpenAI needs a pause after it and a clean voice."""
+        word = stop_in(words, dur)
+        if word is None or self.ending or self._stop_task:
+            return
+        if self.b.dev.recently_playing(dur + 1.0) and says(self._own_words(), word):       # + what still sounds after «idle»
+            log.info("our own «%s» ignored", word)
+            return
+        log.info("«%s» heard on the Pi: %r", word, " ".join(w for w, _, _ in words))
+        self._stop_task = asyncio.get_running_loop().create_task(self.end("stop word"))
+
+    def _own_words(self) -> str:
+        """What the speaker said last, or is saying now."""
+        return f"{self.last_agent_text} {self.oai.saying if self.oai else ''}"
 
     async def on_audio(self, data: bytes, data2: bytes | None):
         """Session start: hold the first HOLD_S of the feed, find the wake chime in it (its offset
@@ -428,9 +492,10 @@ class Session:
             if data:
                 self.hold.append(data)
             held = sum(len(c) for c in self.hold) / (2 * MIC_RATE)
-            if held < HOLD_S or self.oai is None or not self.oai.ready.is_set():
+            if held < HOLD_S or not self.wake_ok or self.oai is None or not self.oai.ready.is_set():
                 return
             raw, self.hold = b"".join(self.hold), None
+            self.ready_at = time.monotonic()
             pcm = np.frombuffer(raw, dtype=np.int16).copy()
             found = self.b.chime.find(pcm) if self.b.chime else None
             if found:
@@ -486,6 +551,7 @@ class Session:
             data = self._agc(data)            # gentle AGC on top of the XMOS AGC (x1..x8)
         if path == "ch0" and self.spk_task2 is None and len(self.spk_buf) < SPK_PASS2_S * MIC_RATE * 2:
             self._spk_collect(data)
+        self.ear.feed(data)
         if self.b.record:
             self._record(data)
         pcm24 = resample_16k_to_24k(data, self.rs_state)
@@ -694,6 +760,7 @@ class Session:
         if self.ending:
             return
         self.ending = True
+        self.ear.close()
         log.info("session %s ending: %s (%.1fs, %d mic chunks)", self.id, reason, time.monotonic() - self.t0, self.mic_chunks)
         if self.stream:
             self.stream.close(discard=True)
@@ -728,10 +795,11 @@ class Session:
             self.b.last_context = (time.monotonic(), self.history[-8:])
         if not hand_over:
             self.b.dev.session_end()
-            self.b.hass.bus.async_fire("rtbridge_session", {"state": "idle", "session": self.id, "reason": reason,
-                                                             "heard_voice": bool(self.user_text),
-                                                             "speaker": (self.speaker or {}).get("name") or "",
-                                                             "speaker_status": (self.speaker or {}).get("status") or ""})
+            if self.announced:
+                self.b.hass.bus.async_fire("rtbridge_session", {"state": "idle", "session": self.id, "reason": reason,
+                                                                 "heard_voice": bool(self.user_text),
+                                                                 "speaker": (self.speaker or {}).get("name") or "",
+                                                                 "speaker_status": (self.speaker or {}).get("status") or ""})
         for t in self._tasks:
             if t is not asyncio.current_task():
                 t.cancel()
@@ -744,7 +812,9 @@ class Session:
             log.info("wake clip incomplete, not saved")
             return
         meta = {"session": self.id, "wake_word": self.wake_word or "", "reason": reason,
-                "guess": guess(self.did_action, self._maybe_false_wake(), reason),
+                "guess": guess(self.did_action, self._maybe_false_wake(), reason,
+                               None if self.wake_cost is None else self.wake_cost <= WAKE_COST),
+                "heard": self.wake_heard, "cost": self.wake_cost,
                 "speaker": self.speaker, "user": self.user_text[-6:]}
         try:
             path = await self.b.hass.async_add_executor_job(
@@ -962,6 +1032,11 @@ class Session:
                 log.info("agent ends a false wake: %r", quote)
                 asyncio.get_running_loop().create_task(self._end_after_playback())
                 return {"ok": True, "_no_response": True}
+            if is_stop(quote) and not _quote_in(quote, self._own_words()):
+                # No waiting for the transcript: through other voices the model hears «стоп» better than the transcriber does
+                log.info("agent heard %r", quote)
+                self._stop_task = asyncio.get_running_loop().create_task(self.end("stop word"))
+                return {"ok": True, "_no_response": True}
             # The transcript of the farewell usually lands *after* the tool call: give it up to 3 s.
             n = len(self.user_text)
             for _ in range(50):
@@ -969,7 +1044,7 @@ class Session:
                     break
                 await asyncio.sleep(0.1)
             heard = " ".join(self.user_text[-3:]).lower()
-            farewell_words = ("пока", "свидан", "хватит", "отбой", "спасибо", "всё", "все", "замолч", "стоп")
+            farewell_words = ("пока", "свидан", "хватит", "отбой", "спасибо", "всё", "все", "замолч", "стоп", "отстан", "заткн")
             # Accept if the quoted words were transcribed, OR the quote is a clear farewell and the user
             # really said something in the last 6 s (the transcriber mangled «Всё, пока» into «Чопан»);
             # hallucinated farewells come on empty/echo transcripts, which do not count as user text.
@@ -1518,6 +1593,8 @@ class RtBridge:
                                                                 allow_ip=True, require_ssl=False)).rstrip("/")
         self.dev: VoicePE | None = None
         self.session: Session | StopTest | None = None
+        self.hear = partial(hear, async_get_clientsession(hass), SPEAKER_ID_URL)
+        self.refused_at = float("-inf")      # when the last false wake was turned down
         self.stop_test: list[tuple[str, str]] = []   # runs still to do, see stop_test.py
         self._arming: asyncio.Task | None = None
 
@@ -1540,10 +1617,6 @@ class RtBridge:
         if self.session and not self.session.ending:
             await self.session.end("new start from device")
         self.session = Session(self, conversation_id, wake_word)
-        # rtbridge bypasses the Assist pipeline, so assist_satellite never goes «listening»: publish our
-        # own event for automations (pause the TV / music while the speaker listens)
-        self.hass.bus.async_fire("rtbridge_session", {"state": "listening", "session": self.session.id,
-                                                      "wake_word": wake_word or ""})
         await self.session.start()
 
     async def start_stop_test(self):

@@ -110,6 +110,14 @@ class DropReplyTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.s.drop_reply("i1"))
         self.assertEqual((self.audio, self.tools), ([b"r1", b"r2"], ["light"]))
 
+    async def test_what_it_is_saying(self):
+        await self.response("r1")
+        for word in ("Скажи ", "«стоп»."):
+            await self.ev("response.output_audio_transcript.delta", response_id="r1", delta=word)
+        self.assertEqual(self.s.saying, "Скажи «стоп».")
+        await self.response("r2")
+        self.assertEqual(self.s.saying, "")
+
 
 if __name__ == "__main__":
     unittest.main()
